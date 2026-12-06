@@ -296,9 +296,26 @@ pub async fn training_info(app: AppHandle, dir: String) -> TrainingInfo {
 /// The adopted tuned model (beat the original on held-out songs), if its file is there.
 #[tauri::command]
 pub fn training_model(app: AppHandle, dir: String) -> Option<Value> {
-    let cur = read_json(&resolve_dir(&app, &dir).join("models").join("current.json"))?;
+    let models = resolve_dir(&app, &dir).join("models");
+    let mut cur = read_json(&models.join("current.json"))?;
+    if cur["adopted"].as_bool() != Some(true) {
+        return None;
+    }
+    let path = model_path(&models, &cur)?;
+    cur["path"] = path.to_string_lossy().into_owned().into();
+    Some(cur)
+}
+
+/// `path` from current.json, or the same file name in `models/` (a folder trained on another computer,
+/// e.g. a Mac, and copied here).
+fn model_path(models: &Path, cur: &Value) -> Option<PathBuf> {
     let path = cur["path"].as_str()?;
-    (cur["adopted"].as_bool() == Some(true) && Path::new(path).is_file()).then_some(cur)
+    if Path::new(path).is_file() {
+        return Some(PathBuf::from(path));
+    }
+    let name = cur["file"].as_str().or_else(|| path.rsplit(['/', '\\']).next())?;
+    let here = models.join(name);
+    here.is_file().then_some(here)
 }
 
 #[tauri::command]
@@ -552,6 +569,19 @@ mod tests {
         assert_eq!(merged[100], 1.0);
         assert_eq!(merged[20_000], 0.5);
         assert_eq!(union(vec![(1000, 2000), (0, 1000), (5000, 6000)]), vec![(0, 2000), (5000, 6000)]);
+    }
+
+    #[test]
+    fn model_copied_from_another_computer_is_found() {
+        let tmp = std::env::temp_dir().join(format!("mlp-train-model-{}", now_unix()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("mine-20261206-0100.bin"), b"x").unwrap();
+        let mac = serde_json::json!({ "path": "/Users/me/MLP training/models/mine-20261206-0100.bin", "adopted": true });
+        assert_eq!(model_path(&tmp, &mac), Some(tmp.join("mine-20261206-0100.bin")));
+        let win = serde_json::json!({ "path": "D:\\MLP training\\models\\mine-20261206-0100.bin", "adopted": true });
+        assert_eq!(model_path(&tmp, &win), Some(tmp.join("mine-20261206-0100.bin")));
+        assert_eq!(model_path(&tmp, &serde_json::json!({ "path": "/gone/other.bin" })), None);
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]

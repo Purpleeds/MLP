@@ -59,3 +59,20 @@ What a run does:
 
 Progress is printed as JSON lines (`stage`, `progress`, `measure`, `result`, `error`, `log`);
 `last-result.json` holds the last run's numbers.
+
+## By hand on any computer, with a live view (`mlp_tune.py` + `dashboard.py`)
+
+`mlp_tune.py` runs the same data, split, LoRA and export on NVIDIA (CUDA), Apple Silicon (MPS) or the CPU,
+and adds check songs (2 training songs measured every half pass), keeps the best version, stops early when
+a check is more than 30 % above the best (`--stop-above`), and compares the best version with the original
+on the test songs before adopting it. `add` turns audio files + same-named `.lrc` files into training songs.
+`dashboard.py <log>` draws its JSON-lines log live in the terminal (needs `rich`; `add` needs `av`).
+
+```
+<env>\Scripts\python.exe training/mlp_tune.py run --data "<folder>" --max-hours 3 > "<folder>\runs\latest.log"
+<env>\Scripts\python.exe training/dashboard.py "<folder>\runs\latest.log"
+```
+
+Mac (Apple Silicon): one command does setup, start and the live view; see [mac/README.md](mac/README.md).
+A model adopted on another computer works after copying its `models` folder into the PC's training folder
+(the app looks for the file next to `current.json` when the saved path doesn't exist).
