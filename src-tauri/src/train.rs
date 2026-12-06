@@ -296,17 +296,31 @@ pub async fn training_info(app: AppHandle, dir: String) -> TrainingInfo {
     }
 }
 
-/// The adopted tuned model (beat the original on held-out songs), if its file is there.
+/// The adopted tuned model (beat the original on held-out songs), if its file is there: the one trained
+/// here (training folder) or the shared trained model downloaded from Hugging Face, whichever is newer.
 #[tauri::command]
 pub fn training_model(app: AppHandle, dir: String) -> Option<Value> {
-    let models = resolve_dir(&app, &dir).join("models");
+    let own = adopted_in(&resolve_dir(&app, &dir).join("models"));
+    let shared = adopted_in(&shared_models_dir(&app));
+    match (own, shared) {
+        (Some(a), Some(b)) => Some(if b["at"].as_str().unwrap_or("") > a["at"].as_str().unwrap_or("") { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+fn adopted_in(models: &Path) -> Option<Value> {
     let mut cur = read_json(&models.join("current.json"))?;
     if cur["adopted"].as_bool() != Some(true) {
         return None;
     }
-    let path = model_path(&models, &cur)?;
+    let path = model_path(models, &cur)?;
     cur["path"] = path.to_string_lossy().into_owned().into();
     Some(cur)
+}
+
+/// Where the trained model everyone gets (the default Hugging Face repo) is kept: app data, not a training folder.
+fn shared_models_dir(app: &AppHandle) -> PathBuf {
+    crate::ai::ai_dir(app).join("models").join("trained")
 }
 
 /// `path` from current.json, or the same file name in `models/` (a folder trained on another computer,
@@ -388,6 +402,8 @@ struct HfProgress {
     total: u64,
 }
 
+const NOTHING_YET: &str = "no trained model has been uploaded there yet";
+
 async fn hf_get(client: &reqwest::Client, url: &str, token: Option<&str>) -> Result<reqwest::Response, String> {
     let mut req = client.get(url);
     if let Some(t) = token {
@@ -397,15 +413,19 @@ async fn hf_get(client: &reqwest::Client, url: &str, token: Option<&str>) -> Res
     match res.status().as_u16() {
         200..=299 => Ok(res),
         401 | 403 => Err("Hugging Face refused access: the repo is private, so paste your token below".into()),
+        // a missing file in a repo that exists = nothing uploaded yet (not an error)
+        404 if res.headers().get("x-error-code").and_then(|v| v.to_str().ok()) == Some("EntryNotFound") => Err(NOTHING_YET.into()),
         404 => Err("not found on Hugging Face yet (no model adopted, or the repo name is wrong)".into()),
         c => Err(format!("Hugging Face answered HTTP {c}")),
     }
 }
 
-/// Fetch the newest adopted model from `repo` (Hugging Face) into `<training dir>/models/` when it's
-/// newer than the one there. Returns {status: up-to-date | local-newer | none | downloaded, model}.
+/// Fetch the newest adopted model from `repo` (Hugging Face) when it's newer than the one here, into
+/// `<training dir>/models/` (target "training") or the app's shared trained-model folder (target "app",
+/// the default repo everyone gets). `check`: only look (status "available" when there's a newer one).
+/// Returns {status: up-to-date | local-newer | none | available | downloaded, model, remote}.
 #[tauri::command]
-pub async fn training_hf_sync(app: AppHandle, dir: String, repo: String) -> Result<Value, String> {
+pub async fn training_hf_sync(app: AppHandle, dir: String, repo: String, target: Option<String>, check: Option<bool>) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
 
     let repo = repo.trim().trim_start_matches("https://huggingface.co/").trim_matches('/').to_string();
@@ -424,17 +444,22 @@ pub async fn training_hf_sync(app: AppHandle, dir: String, repo: String) -> Resu
     let _done = Done;
     // HF_ENDPOINT: a mirror (same variable as huggingface_hub uses)
     let endpoint = std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into());
-    let models = resolve_dir(&app, &dir).join("models");
+    let models = if target.as_deref() == Some("app") { shared_models_dir(&app) } else { resolve_dir(&app, &dir).join("models") };
     let token = hf_token(&app);
     let emit = |received, total| {
         let _ = app.emit("training-hf", HfProgress { received, total });
     };
-    let r = hf_fetch(&models, &endpoint, &repo, token.as_deref(), &emit).await;
+    let r = hf_fetch_opt(&models, &endpoint, &repo, token.as_deref(), check.unwrap_or(false), &emit).await;
     emit(0, 0);
     r
 }
 
+#[cfg(test)]
 async fn hf_fetch(models: &Path, endpoint: &str, repo: &str, token: Option<&str>, progress: &(dyn Fn(u64, u64) + Sync)) -> Result<Value, String> {
+    hf_fetch_opt(models, endpoint, repo, token, false, progress).await
+}
+
+async fn hf_fetch_opt(models: &Path, endpoint: &str, repo: &str, token: Option<&str>, check: bool, progress: &(dyn Fn(u64, u64) + Sync)) -> Result<Value, String> {
     use futures_util::StreamExt;
     use sha2::{Digest, Sha256};
     use std::io::Write;
@@ -446,16 +471,20 @@ async fn hf_fetch(models: &Path, endpoint: &str, repo: &str, token: Option<&str>
         .build()
         .map_err(|e| e.to_string())?;
     let base = format!("{}/{repo}/resolve/main", endpoint.trim_end_matches('/'));
-    let remote: Value = hf_get(&client, &format!("{base}/current.json"), token)
-        .await?
-        .json()
-        .await
-        .map_err(|e| format!("current.json on Hugging Face isn't readable ({e})"))?;
     let local = read_json(&models.join("current.json"));
     let local_ok = local.as_ref().is_some_and(|l| model_path(models, l).is_some());
+    let remote: Value = match hf_get(&client, &format!("{base}/current.json"), token).await {
+        Ok(res) => res.json().await.map_err(|e| format!("current.json on Hugging Face isn't readable ({e})"))?,
+        Err(e) if e == NOTHING_YET => return Ok(serde_json::json!({ "status": "none", "model": if local_ok { local } else { None } })),
+        Err(e) => return Err(e),
+    };
     let (take, why) = hf_should_take(local.as_ref(), local_ok, &remote);
+    let summary = serde_json::json!({ "at": remote["at"], "file": remote["file"], "bytes": remote["bytes"], "baseError": remote["baseError"], "tunedError": remote["tunedError"], "metric": remote["metric"], "songs": remote["songs"] });
     if !take {
-        return Ok(serde_json::json!({ "status": why, "model": if local_ok { local } else { None } }));
+        return Ok(serde_json::json!({ "status": why, "model": if local_ok { local } else { None }, "remote": summary }));
+    }
+    if check {
+        return Ok(serde_json::json!({ "status": "available", "model": if local_ok { local } else { None }, "remote": summary }));
     }
     let name = remote["file"].as_str().unwrap_or("").to_string();
     if !valid_model_name(&name) {
@@ -497,6 +526,28 @@ async fn hf_fetch(models: &Path, endpoint: &str, repo: &str, token: Option<&str>
     std::fs::write(&tmp, serde_json::to_string_pretty(&cur).unwrap_or_default()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, models.join("current.json")).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({ "status": "downloaded", "model": cur }))
+}
+
+/// A message the person has to acknowledge: a Windows message box with OK (topmost), waited for.
+/// Elsewhere returns false and the UI shows its own.
+#[tauri::command]
+pub async fn ai_notice(title: String, text: String) -> bool {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            use windows::core::HSTRING;
+            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST};
+            unsafe { MessageBoxW(None, &HSTRING::from(text.as_str()), &HSTRING::from(title.as_str()), MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND) };
+            true
+        })
+        .await
+        .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, text);
+        false
+    }
 }
 
 #[tauri::command]
@@ -834,6 +885,13 @@ mod tests {
         assert_eq!(model_path(&models, &local), Some(models.join("mine-20261206-0100.bin")));
         // second check: nothing new
         assert_eq!(run().unwrap()["status"], "up-to-date");
+        // only looking: a newer model is reported, not downloaded
+        let newer = serde_json::json!({ "adopted": true, "file": "mine-3.bin", "at": "2026-12-08T10:00:00+00:00", "sha256": sha, "tunedError": 0.2 });
+        let srv3 = serve(vec![("/me/y/resolve/main/current.json", newer.to_string().into_bytes())], 1);
+        let r = tauri::async_runtime::block_on(hf_fetch_opt(&models, &srv3, "me/y", None, true, &|_, _| {})).unwrap();
+        assert_eq!(r["status"], "available");
+        assert_eq!(r["remote"]["file"], "mine-3.bin");
+        assert!(!models.join("mine-3.bin").exists());
         // a damaged download is thrown away
         let bad = serde_json::json!({ "adopted": true, "file": "mine-2.bin", "at": "2026-12-07T10:00:00+00:00", "sha256": "00" });
         let srv2 = serve(

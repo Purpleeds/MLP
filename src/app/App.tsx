@@ -9,6 +9,7 @@ import { displayMeta, elementsFor, toolbarControls } from "../core/display";
 import { useArtwork } from "../core/art/hires";
 import { useSpotifyTrack } from "../core/spotify";
 import { AiIndicator } from "./AiIndicator";
+import { TrainedNote, useFallbackReminder } from "./TrainedNote";
 import { useWindowPlacement } from "../core/placement";
 import { currentLine } from "../core/currentLine";
 import { accentFrom, extractPalette, hex } from "../render/palette";
@@ -295,6 +296,7 @@ export default function App() {
     return () => void off.then((f) => f());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  useFallbackReminder();
   useModeWindowSize(mode);
   useWindowPlacement();
   useObsBridge(live, s.app.obs, s.app.obsPort);
@@ -406,6 +408,7 @@ export default function App() {
       {s.debug.overlay && <DebugOverlay np={live} />}
       {!locked && <Toolbar np={np} actions={actions} playback={toolbarControls(s)} />}
       {s.ai.indicator && s.ai.listen && mode !== "overlay" && <AiIndicator />}
+      {!locked && mode !== "overlay" && mode !== "bar" && mode !== "mini" && <TrainedNote />}
       {toast.node}
       {s.app.screenReader && <LineAnnouncer />}
       {locked && <div className="lock-badge">Locked</div>}

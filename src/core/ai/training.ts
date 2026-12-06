@@ -5,7 +5,7 @@
 // on songs it never trained on.
 import { useEffect, useRef } from "react";
 import { isTauri, platform } from "../platform";
-import { getSettings } from "../settings/store";
+import { getSettings, updateSettings } from "../settings/store";
 import type { Settings } from "../settings/schema";
 import { trackKey, type NowPlaying } from "../playback/clock";
 import type { Lyrics } from "../lyrics/model";
@@ -134,30 +134,48 @@ export interface TunedModel {
 
 let tunedCache: { dir: string; at: number; model: TunedModel | null } | null = null;
 
-// ---------- models trained on another computer (a Mac), shared through Hugging Face ----------
-export interface HfSync {
-  status: "up-to-date" | "local-newer" | "none" | "downloaded";
-  model: (TunedModel & { at?: string; from?: string }) | null;
+// ---------- trained models shared through Hugging Face ----------
+// Everyone gets MLP's own trained model (trained on the owner's Mac with training/mac/train.sh and
+// uploaded there) unless Settings names another repo. The first time AI lyrics are used it's downloaded
+// (3 tries); if that fails AI lyrics use the untrained model and a popup says so. Later versions are
+// only downloaded when the person clicks "Update to trained version".
+export const DEFAULT_TUNED_REPO = "Purpleed/mlp-whisper-tuned";
+export const tunedRepoOf = (s: Settings) => s.ai.tunedRepo.trim() || DEFAULT_TUNED_REPO;
+/** Own training on this PC (or a training folder set) keeps models in the training folder; everyone else in app data. */
+export const hfTargetOf = (s: Settings) => (s.ai.saveTraining || s.ai.trainingDir.trim() ? "training" : "app");
+
+export interface HfRemote {
+  at?: string;
+  file?: string;
+  bytes?: number;
+  baseError?: number;
+  tunedError?: number;
+  metric?: string;
 }
-/** How often the app looks for a newer model on Hugging Face (also when Settings → Train opens). */
+export interface HfSync {
+  status: "up-to-date" | "local-newer" | "none" | "available" | "downloaded";
+  model: (TunedModel & { at?: string; from?: string }) | null;
+  remote?: HfRemote;
+}
+/** How often the app looks for a newer trained model (also when Settings → AI opens). */
 export const HF_CHECK_MS = 6 * 3600_000;
-let hfLast = 0;
+export const TRAINED_TRIES = 3;
+export const TRAINED_WAITS_MS = [5_000, 15_000];
+
 let hfRunning: Promise<HfSync> | null = null;
 
-/** Download the newest adopted model from the Hugging Face repo when it's newer than the one here. */
-export function syncTunedFromHf(s: Settings, force = false): Promise<HfSync> | null {
-  const repo = s.ai.tunedRepo.trim();
+/** Ask Rust: `check` only looks (status "available"), else downloads a newer adopted model. */
+export function syncTunedFromHf(s: Settings, check = false): Promise<HfSync> | null {
+  const repo = tunedRepoOf(s);
   if (!isTauri() || !repo) return null;
   if (hfRunning) return hfRunning;
-  if (!force && Date.now() - hfLast < HF_CHECK_MS) return null;
-  hfLast = Date.now();
   hfRunning = platform
-    .invoke<HfSync>("training_hf_sync", { dir: s.ai.trainingDir, repo })
+    .invoke<HfSync>("training_hf_sync", { dir: s.ai.trainingDir, repo, target: hfTargetOf(s), check })
     .then((r) => {
       if (!r) throw new Error("not available in this build");
       if (r.status === "downloaded") {
         forgetTunedCache();
-        platform.log(`[training] new tuned model from ${repo}`);
+        platform.log(`[training] new trained model from ${repo}`);
       }
       return r;
     })
@@ -165,11 +183,116 @@ export function syncTunedFromHf(s: Settings, force = false): Promise<HfSync> | n
   return hfRunning;
 }
 
+// ---- state shared by the lyrics window and Settings (per window; the flags live in settings) ----
+export interface TrainedState {
+  /** idle | checking | downloading | trained (have it, newest) | none (nothing uploaded yet) | error */
+  phase: "idle" | "checking" | "downloading" | "trained" | "none" | "error";
+  /** a newer trained model than the one here (from the last check) */
+  update?: HfRemote;
+  progress?: { received: number; total: number };
+  attempt?: number;
+  error?: string;
+}
+let trained: TrainedState = { phase: "idle" };
+const listeners = new Set<() => void>();
+const setTrained = (t: Partial<TrainedState>) => {
+  trained = { ...trained, ...t };
+  listeners.forEach((f) => f());
+};
+export const trainedState = () => trained;
+export const onTrained = (f: () => void) => (listeners.add(f), () => void listeners.delete(f));
+
+/** Whether to offer "Update to trained version": on the untrained fallback, or a newer trained model is out. */
+export const offerTrainedUpdate = (s: Settings, t: TrainedState) => s.ai.useTuned && t.phase !== "downloading" && (s.ai.trainedFallback || !!t.update);
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export const FALLBACK_TITLE = "MLP · AI model";
+export const fallbackText = (error: string) =>
+  `MLP couldn't download the trained AI model after ${TRAINED_TRIES} tries (${error}).\n\n` +
+  "AI lyrics now use the untrained version of the model. To try again later, use “Update to trained version” " +
+  "in the lyrics window's AI note or in Settings → AI listening.";
+
+/** The popup the person has to click OK on (a Windows message box; elsewhere the browser alert). */
+export async function showFallbackNotice(error: string): Promise<void> {
+  const shown = await platform.invoke<boolean>("ai_notice", { title: FALLBACK_TITLE, text: fallbackText(error) }).catch(() => false);
+  if (!shown && typeof window !== "undefined") window.alert(fallbackText(error));
+  await updateSettings("ai.trainedFallbackSeen", true);
+}
+
+/**
+ * Download the trained model, up to 3 tries. On success the fallback flags are cleared; when all tries
+ * fail AI lyrics stay on the untrained model and the person gets the OK popup. "Nothing uploaded yet" is
+ * not a failure (there's simply no trained version to use).
+ */
+export async function installTrained(deps: { sync?: typeof syncTunedFromHf; wait?: (ms: number) => Promise<unknown>; notice?: typeof showFallbackNotice } = {}): Promise<HfSync | null> {
+  const sync = deps.sync ?? syncTunedFromHf;
+  const wait = deps.wait ?? sleep;
+  const notice = deps.notice ?? showFallbackNotice;
+  if (trained.phase === "downloading") return null;
+  let error = "";
+  for (let attempt = 1; attempt <= TRAINED_TRIES; attempt++) {
+    setTrained({ phase: "downloading", attempt, error: undefined, progress: undefined });
+    try {
+      const r = await sync(getSettings(), false);
+      if (!r) return null;
+      await updateSettings("ai.trainedTried", true);
+      if (getSettings().ai.trainedFallback) await updateSettings("ai.trainedFallback", false);
+      setTrained({ phase: r.status === "none" ? "none" : "trained", update: undefined, progress: undefined });
+      return r;
+    } catch (e) {
+      error = String(e).replace(/^Error: /, "");
+      // the other window (lyrics / Settings) is already getting it
+      if (/already checking/.test(error)) return setTrained({ phase: "idle", attempt: undefined }), null;
+      platform.log(`[training] trained model, try ${attempt}: ${error}`);
+      if (attempt < TRAINED_TRIES) await wait(TRAINED_WAITS_MS[attempt - 1] ?? 15_000);
+    }
+  }
+  setTrained({ phase: "error", error, progress: undefined });
+  await updateSettings("ai.trainedTried", true);
+  await updateSettings("ai.trainedFallback", true);
+  await updateSettings("ai.trainedFallbackSeen", false);
+  await notice(error);
+  return null;
+}
+
+/** Look (without downloading) whether a newer trained model is out. */
+export async function checkTrained(): Promise<HfSync | null> {
+  if (trained.phase === "downloading" || trained.phase === "checking") return null;
+  const before = trained.phase;
+  setTrained({ phase: "checking" });
+  try {
+    const r = await syncTunedFromHf(getSettings(), true);
+    if (!r) return setTrained({ phase: before }), null;
+    setTrained({ phase: r.status === "none" ? "none" : r.model ? "trained" : before, update: r.status === "available" ? r.remote : undefined });
+    return r;
+  } catch (e) {
+    setTrained({ phase: before, error: String(e) });
+    return null;
+  }
+}
+
+let checkedAt = 0;
+/** Lyrics window: every 6 h, look for a newer trained model (button, no download). */
+export function maybeCheckTrained(s: Settings): void {
+  if (!isTauri() || !s.ai.useTuned || !s.ai.trainedTried) return;
+  if (Date.now() - checkedAt < HF_CHECK_MS) return;
+  checkedAt = Date.now();
+  void checkTrained();
+}
+
+if (isTauri() && typeof window !== "undefined") {
+  void platform.on<{ received: number; total: number }>("training-hf", (p) => {
+    if (trained.phase === "downloading") setTrained({ progress: p.total || p.received ? p : undefined });
+  });
+}
+
 /** The adopted tuned model's file, if training produced one that beat the original (cached 30 s). */
 export async function tunedModelFor(s: Settings): Promise<string | null> {
   if (!isTauri()) return null;
-  // Not awaited: this song uses what's here; a newer model from Hugging Face is used once it's in.
-  syncTunedFromHf(s)?.catch((e) => platform.log(`[training] Hugging Face: ${e}`));
+  // First use: get the trained model (not awaited: this song uses what's here, the trained one once it's in).
+  if (!s.ai.trainedTried && trained.phase === "idle") void installTrained();
+  else maybeCheckTrained(s);
   const dir = s.ai.trainingDir;
   if (!tunedCache || tunedCache.dir !== dir || Date.now() - tunedCache.at > 30_000) {
     const model = await platform.invoke<TunedModel | null>("training_model", { dir }).catch(() => null);

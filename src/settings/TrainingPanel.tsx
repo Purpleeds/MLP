@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { isTauri, platform } from "../core/platform";
 import { updateSettings, useSettings } from "../core/settings/store";
-import { forgetTunedCache, syncTunedFromHf } from "../core/ai/training";
+import { DEFAULT_TUNED_REPO, forgetTunedCache, syncTunedFromHf } from "../core/ai/training";
 
 interface Job {
   kind: string;
@@ -190,6 +190,7 @@ const HF_STATUS: Record<string, string> = {
   "up-to-date": "You have the newest model from there.",
   "local-newer": "The model trained on this PC is newer, so it stays.",
   none: "No model has been adopted there yet.",
+  available: "A newer trained model is there: click \"Download newest\" to get it.",
 };
 
 /** Models trained on a Mac (training/mac/train.sh) arrive through the owner's Hugging Face repo. */
@@ -206,8 +207,8 @@ function HfModels({ hasToken, onChange }: { hasToken: boolean; onChange: () => v
     return () => void off.then((f) => f());
   }, []);
 
-  const check = (cur = s) => {
-    const p = syncTunedFromHf(cur, true);
+  const check = (cur = s, onlyLook = false) => {
+    const p = syncTunedFromHf(cur, onlyLook);
     if (!p) return;
     setStatus("Checking…");
     p.then(
@@ -222,17 +223,16 @@ function HfModels({ hasToken, onChange }: { hasToken: boolean; onChange: () => v
       },
     ).finally(() => setGot(null));
   };
-  // Look once when the page opens (cheap: one small JSON file).
+  // Look once when the page opens (cheap: one small JSON file); downloading is the button's job.
   useEffect(() => {
-    if (s.ai.tunedRepo) check();
+    check(s, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once
   }, []);
 
   const save = async () => {
     const v = repo.trim().replace(/^https:\/\/huggingface\.co\//, "").replace(/\/+$/, "");
     await updateSettings("ai.tunedRepo", v);
-    if (v) check({ ...s, ai: { ...s.ai, tunedRepo: v } });
-    else setStatus("");
+    check({ ...s, ai: { ...s.ai, tunedRepo: v } });
   };
   const saveToken = () =>
     void platform.invoke("training_hf_token", { token }).then(
@@ -247,21 +247,21 @@ function HfModels({ hasToken, onChange }: { hasToken: boolean; onChange: () => v
         <span className="inline">
           <input
             className="text"
-            placeholder="name/mlp-whisper-tuned"
+            placeholder={DEFAULT_TUNED_REPO}
             value={repo}
             spellCheck={false}
             onChange={(e) => setRepo(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && void save()}
           />
           <button className="btn" onClick={() => void save()}>
-            {repo.trim() === s.ai.tunedRepo ? "Check now" : "Save"}
+            {repo.trim() === s.ai.tunedRepo ? "Download newest" : "Save"}
           </button>
         </span>
       </div>
       <p className="help">
         {got
           ? `Downloading the model… ${(got.received / 1e9).toFixed(2)}${got.total ? ` of ${(got.total / 1e9).toFixed(2)}` : ""} GB`
-          : status || "Models trained on your Mac (training/mac/train.sh) are uploaded there. Paste the repo name the Mac shows, and the newest adopted model is downloaded by itself (checked every 6 hours)."}
+          : status || `Trained models come from this Hugging Face repo (empty = MLP's own, ${DEFAULT_TUNED_REPO}). Models trained on your Mac (training/mac/train.sh) go to your own repo: paste its name here.`}
       </p>
       {(needToken || hasToken) && (
         <div className="inline">

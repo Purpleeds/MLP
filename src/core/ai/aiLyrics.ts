@@ -12,7 +12,7 @@ import { songKey, songs } from "../lyrics/service";
 import { removeTiming, type SongId } from "./timingFiles";
 import { detectedLanguage, downloadInfo, filterSegments, missingWhisper, nextChunk, segmentsFrom, segmentsToLines, settle, sizeText, type AssetInfo, type WhisperJson } from "./transcribe";
 import { addHandFixes, canSkip, handFixes, lockedShare, MAX_PASSES, mergePasses, settled, type AiLine, type AiPass, type HandFix } from "./passes";
-import { tunedModelFor } from "./training";
+import { installTrained, tunedModelFor } from "./training";
 import { aiStatus, downloadAssets } from "./setup";
 
 /** Version 1 (one transcript per song, before plays were merged). */
@@ -153,6 +153,8 @@ export async function setUpAiLyrics(): Promise<void> {
     await downloadAssets(missing, (detail) => setStatus({ phase: "off", need: "download", detail }));
     assets = null;
     setStatus({ phase: "listening", need: undefined, download: undefined, detail: "Listening…" });
+    // then the trained version of the model (3 tries; on failure the untrained one is used, with a popup)
+    if (getSettings().ai.useTuned && !getSettings().ai.trainedTried) void installTrained();
   } catch (e) {
     assets = null;
     setStatus({ phase: "error", need: "download", detail: `Download failed: ${e}` });
