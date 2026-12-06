@@ -34,6 +34,8 @@ Download `MLP_x.y.z_x64-setup.exe` from [Releases](https://github.com/Purpleeds/
 
 Newest build of `main` (made by GitHub Actions on every push, may be unfinished): [MLP-nightly-setup.exe](https://github.com/Purpleeds/MLP/releases/download/nightly/MLP-nightly-setup.exe). Pushing a tag `v<version>` publishes a normal release with `MLP-setup.exe`, so [releases/latest/download/MLP-setup.exe](https://github.com/Purpleeds/MLP/releases/latest/download/MLP-setup.exe) always points at the newest version (needs the updater key as the `TAURI_SIGNING_PRIVATE_KEY` repository secret; see `.github/workflows/build.yml`).
 
+**Portable (no installer):** `MLP-portable.exe` is one file that runs from anywhere (Downloads, a USB stick): [nightly](https://github.com/Purpleeds/MLP/releases/download/nightly/MLP-nightly-portable.exe), and `MLP-portable.exe` on tagged releases. On first start it unpacks itself (≈ 60 MB, once per version) into `%LOCALAPPDATA%\MLP\portable` and runs from there; settings, lyrics cache and AI downloads live in `%APPDATA%\com.mlp.lyrics` like the installed app (the two share them, don't run both at once). It doesn't update itself: Settings → Updates opens the new portable exe's download instead. The AI models (up to ~4 GB) aren't inside; they download on first use, or put the full package's `ai-data` folder (`npm run build:full`) next to the exe for offline use. Needs the WebView2 runtime (part of Windows 11 and current Windows 10; the exe offers the download if it's missing). Build it locally with `npm run build:portable`.
+
 Windows hides new tray icons under the **^** arrow near the clock — drag the MLP icon onto the taskbar to keep it visible.
 
 ## Use
