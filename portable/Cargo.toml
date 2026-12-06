@@ -1,0 +1,37 @@
+# The portable MLP: one exe that needs no installer. It carries mlp.exe and the runtime DLLs the
+# installer would put next to it (DirectML, MSVC C++ runtime, OpenMP), unpacks them once per version
+# into %LOCALAPPDATA%\MLP\portable\<version>-<id> and starts mlp.exe from there.
+# Built by scripts/build-portable.mjs (after `tauri build`), which passes the files in MLP_PAYLOAD_DIR.
+[package]
+name = "mlp-portable"
+version = "0.2.0"
+license = "MIT"
+description = "MLP floating lyrics (portable)"
+authors = ["Purpleeds"]
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "mlp-portable"
+path = "src/main.rs"
+
+[dependencies]
+zip = { version = "9.9", default-features = false, features = ["xz"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+
+[build-dependencies]
+zip = { version = "9.9", default-features = false, features = ["xz"] }
+sha2 = "0.11"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

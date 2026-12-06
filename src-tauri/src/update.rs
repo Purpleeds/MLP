@@ -39,12 +39,29 @@ pub async fn update_check(app: AppHandle, url: String) -> Result<UpdateInfo, Str
     }
 }
 
-/// Download (signature-checked), run the installer and restart.
+/// Started by the portable exe (portable/src/main.rs sets this to its own path).
+pub fn portable_exe() -> Option<std::path::PathBuf> {
+    std::env::var_os("MLP_PORTABLE_EXE").map(std::path::PathBuf::from)
+}
+
+/// Download (signature-checked), run the installer and restart. The portable exe can't be updated
+/// in place (the updater would install MLP instead), so it gets the new portable exe in the browser.
 #[tauri::command]
 pub async fn update_install(app: AppHandle, url: String) -> Result<(), String> {
     let Some(u) = updater(&app, &url)?.check().await.map_err(|e| e.to_string())? else {
         return Err("No update available.".into());
     };
+    if portable_exe().is_some() {
+        let page = match url.trim().strip_suffix("latest.json") {
+            Some(base) => format!("{base}MLP-portable.exe"),
+            None => url.trim().to_string(),
+        };
+        crate::spotify::open_url(&page)?;
+        return Err(format!(
+            "This is the portable MLP, so it doesn't update itself: MLP-portable.exe {} is downloading in your browser. Quit MLP (tray icon) and start the new file.",
+            u.version
+        ));
+    }
     let a = app.clone();
     let mut got = 0u64;
     u.download_and_install(

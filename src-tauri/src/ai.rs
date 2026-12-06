@@ -133,11 +133,16 @@ pub fn ai_dir(app: &AppHandle) -> PathBuf {
     app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir()).join("ai")
 }
 
-/// AI files that came with the installer: `<install folder>/ai` (`MLP_BUNDLED_AI` overrides it).
+/// AI files that came with the installer: `<install folder>/ai`. For the portable exe: an `ai` (or the
+/// full package's `ai-data`) folder next to it. `MLP_BUNDLED_AI` overrides both.
 pub fn bundled_dir() -> Option<PathBuf> {
-    let dir = match std::env::var_os("MLP_BUNDLED_AI") {
-        Some(d) => PathBuf::from(d),
-        None => std::env::current_exe().ok()?.parent()?.join("ai"),
+    let dir = match (std::env::var_os("MLP_BUNDLED_AI"), crate::update::portable_exe()) {
+        (Some(d), _) => PathBuf::from(d),
+        (None, Some(exe)) => {
+            let near = exe.parent()?;
+            [near.join("ai"), near.join("ai-data")].into_iter().find(|d| d.is_dir())?
+        }
+        (None, None) => std::env::current_exe().ok()?.parent()?.join("ai"),
     };
     dir.is_dir().then_some(dir)
 }
