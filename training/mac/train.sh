@@ -9,7 +9,7 @@
 #   bash train.sh test       a 5-minute smoke test of the whole pipeline (never adopted)
 #
 # Songs: ~/MLP training/songs (copied from the PC's training folder), or audio files with a
-# same-named .lrc dropped into ~/MLP training/add. Set MLP_TRAINING_DIR to use another folder.
+# same-named .lrc / .srt / .vtt lyrics dropped into ~/MLP training/add. Set MLP_TRAINING_DIR to use another folder.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -63,7 +63,7 @@ watch() {
 }
 
 add_dropped() {
-  if find "$DATA/add" -maxdepth 3 -type f -name '*.lrc' 2>/dev/null | grep -q .; then
+  if find "$DATA/add" -maxdepth 3 -type f \( -iname '*.lrc' -o -iname '*.srt' -o -iname '*.vtt' \) -not -path '*/added/*' 2>/dev/null | grep -q .; then
     say "Adding the songs in $DATA/add…"
     "$PY" "$SRC/mlp_tune.py" add --data "$DATA" --from "$DATA/add" --move | "$PY" -c '
 import json, sys
@@ -89,7 +89,7 @@ start() {
   if [ "$n" -lt 2 ]; then
     echo "No songs yet: $DATA/songs has $n." >&2
     echo "Copy the songs folder from the PC's training folder (D:\\MLP training\\songs) there," >&2
-    echo "or drop audio files with same-named .lrc lyrics into $DATA/add, then run this again." >&2
+    echo "or drop audio files with same-named .lrc / .srt lyrics into $DATA/add, then run this again." >&2
     exit 1
   fi
   mkdir -p "$DATA/runs"

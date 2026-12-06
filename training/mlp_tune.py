@@ -8,7 +8,7 @@ Same data, split and export as mlp_train.py (which the Windows app runs), plus:
   * at the end the best version is measured on the test songs against the original model and is only
     adopted when it is at least 1 % better there (and there are enough test songs to judge).
 
-    python mlp_tune.py add   --data DIR --from FOLDER      # audio files + same-named .lrc → songs/
+    python mlp_tune.py add   --data DIR --from FOLDER      # audio + same-named .lrc / .srt / .vtt → songs/
     python mlp_tune.py stats --data DIR
     python mlp_tune.py run   --data DIR [--max-hours 3] [--device auto|cuda|mps|cpu] [--smoke]
 
@@ -38,7 +38,8 @@ from mlp_train import SR, emit, log, song_id, windows  # noqa: E402
 AUDIO_EXT = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".aiff", ".aif", ".mp4", ".webm"}
 
 
-# ---------------------------------------------------------------- add: audio + .lrc → training clips
+# ---------------------------------------------------------------- add: audio + .lrc / .srt → training clips
+LYRICS_EXT = (".lrc", ".srt", ".vtt")  # first one found next to the audio wins
 def parse_lrc(text: str, dur_ms: int) -> list[dict]:
     """[mm:ss.xx] lines (several stamps per line allowed); an empty stamped line ends the line before it."""
     stamp = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
@@ -60,6 +61,54 @@ def parse_lrc(text: str, dur_ms: int) -> list[dict]:
         end = max(start + 500, min(nxt - 50, start + 10_000))
         out.append({"start": start, "end": end, "text": words, "trusted": True, "timing": "lyrics"})
     return out
+
+
+def parse_subtitles(text: str, dur_ms: int) -> list[dict]:
+    r"""SubRip (.srt) / WebVTT (.vtt) cues: each cue is one line with its own start and end.
+
+    00:01:02,500 --> 00:01:05,000   (also 01:02.500, "." or ","; cue settings after the end time ignored)
+    Formatting (<i>, <font …>, {\an8}) and music notes are removed; a cue's text lines are joined.
+    """
+    t = r"(?:(\d+):)?(\d{1,2}):(\d{2})[,.](\d{1,3})"
+    timing = re.compile(t + r"\s*-->\s*" + t)
+
+    def ms(h, m, s_, f):
+        return ((int(h or 0) * 60 + int(m)) * 60 + int(s_)) * 1000 + int(f.ljust(3, "0")[:3])
+
+    out = []
+    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n").replace("\r", "\n")):
+        rows = block.strip().split("\n")
+        k = next((i for i, r in enumerate(rows) if timing.search(r)), None)
+        if k is None:
+            continue
+        g = timing.search(rows[k]).groups()
+        start, end = ms(*g[:4]), ms(*g[4:])
+        cue = [re.sub(r"<[^>]*>|\{[^}]*\}", "", r) for r in rows[k + 1 :]]
+        cue = [re.sub(r"[♪♫♬♩#]+", " ", r).strip(" -–") for r in cue]
+        joined = " ".join(" ".join(r.split()) for r in cue if r.strip())
+        if not joined or end <= start:
+            continue
+        out.append({"start": start, "end": min(end, dur_ms or end), "text": joined, "trusted": True, "timing": "lyrics"})
+    out.sort(key=lambda l: l["start"])
+    return out
+
+
+def read_text_any(p: Path) -> str:
+    """Subtitle files come in many encodings: UTF-8 / UTF-16 (BOM), else Shift-JIS, else Windows-1252."""
+    raw = p.read_bytes()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    for enc in ("utf-8-sig", "cp932"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("cp1252", errors="replace")
+
+
+def read_lyrics(p: Path, dur_ms: int) -> list[dict]:
+    text = read_text_any(p)
+    return parse_lrc(text, dur_ms) if p.suffix.lower() == ".lrc" else parse_subtitles(text, dur_ms)
 
 
 def script_lang(lines: list[str]) -> str | None:
@@ -107,13 +156,14 @@ def safe_name(s: str) -> str:
 
 
 def add_songs(data: Path, src: Path, move_done: bool = False) -> dict:
-    """Each audio file with a same-named .lrc next to it becomes songs/<title - artist [file]>/."""
+    """Each audio file with a same-named .lrc / .srt / .vtt next to it becomes songs/<title - artist [file]>/."""
     added, skipped = [], []
-    files = sorted(p for p in src.rglob("*") if p.suffix.lower() in AUDIO_EXT and not p.name.startswith("."))
+    done_dir = src / "added"
+    files = sorted(p for p in src.rglob("*") if p.suffix.lower() in AUDIO_EXT and not p.name.startswith(".") and done_dir not in p.parents)
     for audio_p in files:
-        lrc_p = audio_p.with_suffix(".lrc")
-        if not lrc_p.is_file():
-            skipped.append(f"{audio_p.name}: no {lrc_p.name} next to it")
+        lrc_p = next((q for q in (audio_p.with_suffix(e) for e in LYRICS_EXT + tuple(e.upper() for e in LYRICS_EXT)) if q.is_file()), None)
+        if lrc_p is None:
+            skipped.append(f"{audio_p.name}: no {audio_p.stem}.lrc / .srt / .vtt next to it")
             continue
         try:
             samples, tags = decode_16k(audio_p)
@@ -121,7 +171,7 @@ def add_songs(data: Path, src: Path, move_done: bool = False) -> dict:
             skipped.append(f"{audio_p.name}: can't read the audio ({e})")
             continue
         dur = round(len(samples) * 1000 / SR)
-        lines = parse_lrc(lrc_p.read_text(encoding="utf-8-sig", errors="replace"), dur)
+        lines = read_lyrics(lrc_p, dur)
         if len(lines) < 4 or dur < 30_000:
             skipped.append(f"{audio_p.name}: too short or fewer than 4 timed lines")
             continue
@@ -151,10 +201,9 @@ def add_songs(data: Path, src: Path, move_done: bool = False) -> dict:
         (folder / "song.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
         added.append(folder.name)
         if move_done:
-            done = src / "added"
-            done.mkdir(exist_ok=True)
+            done_dir.mkdir(exist_ok=True)
             for p in (audio_p, lrc_p):
-                shutil.move(str(p), str(done / p.name))
+                shutil.move(str(p), str(done_dir / p.name))
     return {"added": added, "skipped": skipped}
 
 
@@ -543,7 +592,7 @@ def main() -> int:
         f.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    ad = sub.add_parser("add", help="turn audio files with same-named .lrc files into training songs")
+    ad = sub.add_parser("add", help="turn audio files with same-named .lrc / .srt / .vtt lyrics into training songs")
     ad.add_argument("--data", required=True)
     ad.add_argument("--from", dest="src", required=True)
     ad.add_argument("--move", action="store_true", help="move added files into <from>/added")

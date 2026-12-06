@@ -16,9 +16,12 @@ of two ways:
   - `split.json` and `langs.json`, so the same songs stay the test songs.
 
   You end up with `~/MLP training/songs/<song>/audio.wav`.
-- **Your own files.** Put audio files (mp3, m4a, flac, wav…) with synced lyrics next to them under the
-  same name (`Song.mp3` + `Song.lrc`) into `~/MLP training/add`. They're turned into training songs when
-  training starts and then moved to `add/added`. Name the files `Artist - Title` if they have no tags.
+- **Your own files.** Put audio files (mp3, m4a, flac, wav…) with timed lyrics next to them under the
+  same name into `~/MLP training/add`: `Song.mp3` + `Song.lrc`, or `Song.mp3` + `Song.srt` (subtitle
+  files work too, also `.vtt`; each subtitle becomes one lyric line with its own start and end time).
+  They're turned into training songs when training starts and then moved to `add/added`. Name the files
+  `Artist - Title` if they have no tags. Subtitle text in any common encoding (UTF-8, UTF-16,
+  Shift-JIS) is read; formatting like `<i>` and ♪ is removed.
 
 More songs is what helps: with fewer than about 30 songs the model learns those songs rather than singing
 in general, and it won't beat the original.
