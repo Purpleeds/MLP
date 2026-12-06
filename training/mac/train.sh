@@ -7,9 +7,11 @@
 #   bash train.sh stop       stop the run (the best version so far is kept in runs/<date>/best-adapter.pt)
 #   bash train.sh stats      how many songs / hours of singing there are
 #   bash train.sh test       a 5-minute smoke test of the whole pipeline (never adopted)
+#   bash train.sh hf         (re)connect your Hugging Face account (asked once on the first start)
+#   bash train.sh upload     send the last run (and its model, if adopted) to Hugging Face again
 #
-# Songs: ~/MLP training/songs (copied from the PC's training folder), or audio files with a
-# same-named .lrc / .srt / .vtt lyrics dropped into ~/MLP training/add. Set MLP_TRAINING_DIR to use another folder.
+# Songs: ~/MLP training/songs (copied from the PC's training folder), or audio files dropped into
+# ~/MLP training/add (lyrics: a same-named .lrc / .srt / .vtt, else synced lyrics are looked up on LRCLIB). Set MLP_TRAINING_DIR to use another folder.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,16 +64,45 @@ watch() {
   fi
 }
 
+# One time: a Hugging Face token, so adopted models go to <you>/mlp-whisper-tuned and the PC app can
+# download them by itself. Skipping is fine (models then stay on this Mac; `train.sh hf` asks again).
+hf_connect() {
+  local force="${1:-}"
+  [ -z "$force" ] && [ -f "$DATA/hf.json" ] && return
+  [ -t 0 ] || return 0
+  echo
+  say "One-time setup: send finished models to your Hugging Face account"
+  echo "Then MLP on your PC downloads each new model by itself (no copying)."
+  echo "  1. Open https://huggingface.co/settings/tokens and sign in"
+  echo "  2. Create new token → Token type: Write → any name (e.g. MLP) → Create token → Copy"
+  echo "  3. Paste it here and press Enter (it stays hidden while you paste)."
+  echo "Press Enter without pasting to skip; models then stay on this Mac."
+  local tok=""
+  read -rs -p "Token: " tok || true
+  echo
+  if [ -z "$tok" ]; then
+    echo '{"repo": ""}' > "$DATA/hf.json"
+    echo "Skipped. Connect later with: bash \"$HERE/train.sh\" hf"
+    return
+  fi
+  local out
+  if out="$(printf '%s\n' "$tok" | HF_HOME="$DATA/hf-cache" "$PY" "$SRC/mlp_tune.py" hf-login --data "$DATA")"; then
+    local repo
+    repo="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["repo"])' "$DATA/hf.json")"
+    say "Connected. Adopted models go to https://huggingface.co/$repo (public)."
+    echo "On the PC, once: MLP Settings → AI listening → Train on my songs → \"Models from Hugging Face\":"
+    echo "  paste   $repo"
+  else
+    printf '%s\n' "$out" | "$PY" -c 'import json,sys; [print(json.loads(l).get("message","")) for l in sys.stdin if l.strip()]' >&2
+    echo "Not connected; it asks again next time (or run: bash \"$HERE/train.sh\" hf)." >&2
+  fi
+}
+
 add_dropped() {
-  if find "$DATA/add" -maxdepth 3 -type f \( -iname '*.lrc' -o -iname '*.srt' -o -iname '*.vtt' \) -not -path '*/added/*' 2>/dev/null | grep -q .; then
-    say "Adding the songs in $DATA/add…"
-    "$PY" "$SRC/mlp_tune.py" add --data "$DATA" --from "$DATA/add" --move | "$PY" -c '
-import json, sys
-for line in sys.stdin:
-    e = json.loads(line)
-    for n in e.get("added", []): print("  + " + n)
-    for n in e.get("skipped", []): print("  skipped " + n)
-'
+  if find "$DATA/add" -maxdepth 3 -type f \( -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.flac' -o -iname '*.wav' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.aac' -o -iname '*.aif*' -o -iname '*.wma' -o -iname '*.mp4' -o -iname '*.webm' \) -not -path '*/added/*' 2>/dev/null | grep -q .; then
+    say "Adding the songs in $DATA/add (lyrics files next to them, else synced lyrics from LRCLIB)…"
+    mkdir -p "$DATA/runs"
+    "$PY" "$SRC/mlp_tune.py" add --data "$DATA" --from "$DATA/add" --move --remove-missing | "$PY" "$HERE/show_added.py" "$DATA/runs/added.log"
   fi
 }
 
@@ -83,22 +114,25 @@ start() {
     watch
     return
   fi
+  hf_connect
   add_dropped
   local n
   n="$(find "$DATA/songs" -mindepth 2 -maxdepth 2 -name song.json 2>/dev/null | wc -l | tr -d ' ')"
   if [ "$n" -lt 2 ]; then
     echo "No songs yet: $DATA/songs has $n." >&2
     echo "Copy the songs folder from the PC's training folder (D:\\MLP training\\songs) there," >&2
-    echo "or drop audio files with same-named .lrc / .srt lyrics into $DATA/add, then run this again." >&2
+    echo "or drop audio files (mp3, m4a, …) into $DATA/add, then run this again." >&2
     exit 1
   fi
   mkdir -p "$DATA/runs"
   [ -f "$LOG" ] && mv "$LOG" "$DATA/runs/previous.log"
+  # what was just added shows in the live view's messages
+  if [ -f "$DATA/runs/added.log" ]; then mv "$DATA/runs/added.log" "$LOG"; else : > "$LOG"; fi
   # Fallback to the CPU for the odd operation Metal doesn't have yet (instead of failing).
   export PYTORCH_ENABLE_MPS_FALLBACK=1
   export HF_HOME="$DATA/hf-cache" HF_HUB_DISABLE_TELEMETRY=1
   # caffeinate -i: no idle sleep while the trainer runs (keep the lid open and the Mac plugged in).
-  nohup caffeinate -i "$PY" -u "$SRC/mlp_tune.py" run --data "$DATA" --max-hours "$hours" "$@" > "$LOG" 2>"$DATA/runs/latest.err" &
+  nohup caffeinate -i "$PY" -u "$SRC/mlp_tune.py" run --data "$DATA" --max-hours "$hours" "$@" >> "$LOG" 2>"$DATA/runs/latest.err" &
   echo $! > "$PIDF"
   say "Training started ($hours h limit). Closing the live view (Ctrl+C) doesn't stop it."
   sleep 1
@@ -119,9 +153,11 @@ case "$cmd" in
     ;;
   stats) setup; add_dropped; "$PY" "$SRC/mlp_tune.py" stats --data "$DATA" ;;
   setup) setup ;;
+  hf) setup; hf_connect force ;;
+  upload) setup; HF_HOME="$DATA/hf-cache" "$PY" "$SRC/mlp_tune.py" publish --data "$DATA" | tail -1 | "$PY" -c 'import json,sys; r=json.loads(sys.stdin.read()); print("Uploaded to https://huggingface.co/"+r["published"] if r.get("published") else "Upload failed: "+str(r.get("publishError") or r.get("message") or "not connected (bash train.sh hf)"))' ;;
   test) shift; setup; start 1 --smoke "$@" ;;
   [0-9]*) shift; setup; start "$cmd" "$@" ;;
   start) shift || true; setup; start 3 "$@" ;;
   -*) setup; start 3 "$@" ;;
-  *) sed -n '2,13p' "$0"; exit 1 ;;
+  *) sed -n '2,15p' "$0"; exit 1 ;;
 esac

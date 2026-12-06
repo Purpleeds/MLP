@@ -268,6 +268,8 @@ pub fn run() {
             train::training_flush,
             train::training_info,
             train::training_model,
+            train::training_hf_sync,
+            train::training_hf_token,
             train::training_open_folder,
             train::training_status,
             train::training_stop,

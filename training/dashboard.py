@@ -39,6 +39,7 @@ class State:
         self.result: dict | None = None
         self.error: str | None = None
         self.messages: list[str] = []
+        self.removed: list[dict] = []
         self.started = time.time()
         self.last_event = 0.0
 
@@ -80,6 +81,8 @@ class State:
         elif ev == "error":
             self.error = e.get("message", "error")
             self.stage = "failed"
+        elif ev == "removed":
+            self.removed += [r for r in e.get("songs", []) if isinstance(r, dict)]
         elif ev == "log":
             self.messages.append(str(e.get("message", ""))[-200:])
         self.messages = self.messages[-6:]
@@ -275,6 +278,10 @@ def bottom_panel(s: State) -> Panel:
         t.append(f"{r.get('steps')} steps, {r.get('checks', 0)} checks, stopped by: {r.get('stopped')}, {r.get('hours')} h", style="dim")
         if r.get("exportError"):
             t.append(f"\nExport failed: {r['exportError']}", style="red")
+        if r.get("published"):
+            t.append(f"\nSent to https://huggingface.co/{r['published']}" + (" (model + scores): the PC app downloads it by itself." if r.get("publishedModel") else " (scores)."), style="green")
+        elif r.get("publishError"):
+            t.append(f"\nUpload to Hugging Face failed ({r['publishError'][:120]}). Try again: bash train.sh upload", style="red")
         return Panel(t, title="Result", title_align="left", border_style="green" if r.get("adopted") else "yellow")
     m = s.measures.get("original")
     t = Text()
@@ -288,11 +295,28 @@ def bottom_panel(s: State) -> Panel:
     return Panel(t or Text("–", style="dim"), title="Test songs and messages", title_align="left")
 
 
+def removed_panel(s: State, rows: int) -> Panel:
+    tbl = Table.grid(padding=(0, 1))
+    tbl.add_column(style="red", no_wrap=True)
+    tbl.add_column(style="bold", no_wrap=True, overflow="ellipsis", max_width=48)
+    tbl.add_column(style="dim", no_wrap=True, overflow="ellipsis")
+    for r in s.removed[:rows]:
+        tbl.add_row("✕", str(r.get("file", "")), str(r.get("why", "")))
+    if len(s.removed) > rows:
+        tbl.add_row("", Text(f"… and {len(s.removed) - rows} more (listed in Terminal above this view)", style="dim"), "")
+    where = "moved to the Trash" if any(r.get("to") == "Trash" for r in s.removed) else "deleted"
+    return Panel(tbl, title=f"Couldn't find lyrics for {len(s.removed)} song{'s' if len(s.removed) != 1 else ''}: {where}", title_align="left", border_style="red")
+
+
 def render(s: State, console: Console) -> Layout:
     w, h = console.size
     lay = Layout()
-    lay.split_column(Layout(header(s), size=4), Layout(name="mid"), Layout(bottom_panel(s), size=6))
-    mid_h = max(10, h - 10)
+    rem_rows = min(len(s.removed), 6, max(1, h // 6)) if s.removed else 0
+    parts = [Layout(header(s), size=4), Layout(name="mid"), Layout(bottom_panel(s), size=6)]
+    if rem_rows:
+        parts.append(Layout(removed_panel(s, rem_rows), size=rem_rows + 2 + (len(s.removed) > rem_rows)))
+    lay.split_column(*parts)
+    mid_h = max(10, h - 10 - (rem_rows + 3 if rem_rows else 0))
     if w >= 110:
         lay["mid"].split_row(Layout(now_panel(s), size=58), Layout(checks_panel(s, w - 58, mid_h)))
     else:

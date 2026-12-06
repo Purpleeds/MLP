@@ -16,12 +16,14 @@ of two ways:
   - `split.json` and `langs.json`, so the same songs stay the test songs.
 
   You end up with `~/MLP training/songs/<song>/audio.wav`.
-- **Your own files.** Put audio files (mp3, m4a, flac, wav…) with timed lyrics next to them under the
-  same name into `~/MLP training/add`: `Song.mp3` + `Song.lrc`, or `Song.mp3` + `Song.srt` (subtitle
-  files work too, also `.vtt`; each subtitle becomes one lyric line with its own start and end time).
-  They're turned into training songs when training starts and then moved to `add/added`. Name the files
-  `Artist - Title` if they have no tags. Subtitle text in any common encoding (UTF-8, UTF-16,
-  Shift-JIS) is read; formatting like `<i>` and ♪ is removed.
+- **Just the songs.** Drop audio files (mp3, m4a, flac, wav…) into `~/MLP training/add`. When training
+  starts, each one gets its synced lyrics from LRCLIB (the lyrics database the app uses), found by artist,
+  title and length; the lyrics are saved next to it as `.lrc`. Name files `Artist - Title.mp3` if they have
+  no tags. Songs whose synced lyrics can't be found (or whose audio can't be read) are **moved to the
+  Trash** and listed in red in the live view, with the reason; only songs skipped because the internet
+  was down stay for the next try. Added songs move to `add/added`.
+  If you have your own timed lyrics, put them next to the song under the same name (`Song.lrc`,
+  `Song.srt` or `Song.vtt`): they're used instead of LRCLIB.
 
 More songs is what helps: with fewer than about 30 songs the model learns those songs rather than singing
 in general, and it won't beat the original.
@@ -49,6 +51,8 @@ another limit add the hours, e.g. `bash …/train.sh 5`.
 | `bash train.sh stop` | stop the run |
 | `bash train.sh stats` | count songs and hours of singing |
 | `bash train.sh test` | 5-minute smoke test of the whole pipeline (never used) |
+| `bash train.sh hf` | connect Hugging Face (asked once on the first start) |
+| `bash train.sh upload` | send the last run to Hugging Face again |
 
 Keep the Mac **plugged in with the lid open**: the script stops idle sleep, but closing the lid sleeps
 the Mac and pauses training. A MacBook Air has no fan, so it slows down a bit once it's warm.
@@ -68,11 +72,20 @@ the Mac and pauses training. A MacBook Air has no fan, so it slows down a bit on
 
 Closing the view (Ctrl+C or closing Terminal) doesn't stop training. Logs: `~/MLP training/runs/latest.log`.
 
-## 4. Use the tuned model on the PC
+## 4. The tuned model on the PC (automatic)
 
-When the result says **ADOPTED**, copy `~/MLP training/models` back to `D:\MLP training\models` on the PC.
-The app picks it up (Settings → AI → Train on my songs → use it for AI lyrics). The Mac exports the model
-unquantized (about 1.6 GB instead of 0.5 GB), which the PC's GPU handles fine.
+The first start asks once for a Hugging Face token (free account; huggingface.co/settings/tokens →
+Create new token → type **Write** → copy → paste in Terminal). It creates a public model repo
+`<your name>/mlp-whisper-tuned`. After every run the scores go there, and when the result says
+**ADOPTED** the model goes there too (about 1.6 GB).
+
+On the PC, once: MLP Settings → AI listening → Train on my songs → **From Hugging Face** → paste the
+repo name the Mac printed (e.g. `yourname/mlp-whisper-tuned`) → Save. From then on the app checks every
+6 hours (and whenever that page opens) and downloads a newer adopted model by itself; AI lyrics use it
+from the next song. A model trained on the PC itself later than the Mac's one wins.
+
+- Skipped the token? `bash train.sh hf` asks again. A failed upload: `bash train.sh upload`.
+- Without Hugging Face you can still copy `~/MLP training/models` to `D:\MLP training\models` by hand.
 
 ## Choices made for the Mac
 

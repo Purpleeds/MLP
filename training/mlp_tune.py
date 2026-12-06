@@ -8,7 +8,7 @@ Same data, split and export as mlp_train.py (which the Windows app runs), plus:
   * at the end the best version is measured on the test songs against the original model and is only
     adopted when it is at least 1 % better there (and there are enough test songs to judge).
 
-    python mlp_tune.py add   --data DIR --from FOLDER      # audio + same-named .lrc / .srt / .vtt → songs/
+    python mlp_tune.py add   --data DIR --from FOLDER      # audio (+ .lrc / .srt / .vtt, else LRCLIB) → songs/
     python mlp_tune.py stats --data DIR
     python mlp_tune.py run   --data DIR [--max-hours 3] [--device auto|cuda|mps|cpu] [--smoke]
 
@@ -155,30 +155,143 @@ def safe_name(s: str) -> str:
     return " ".join(s.split()).strip(". ")[:60]
 
 
-def add_songs(data: Path, src: Path, move_done: bool = False) -> dict:
-    """Each audio file with a same-named .lrc / .srt / .vtt next to it becomes songs/<title - artist [file]>/."""
-    added, skipped = [], []
+# ---- LRCLIB: synced lyrics for songs dropped in without a lyrics file (same database the app uses)
+LRCLIB = os.environ.get("MLP_LRCLIB_URL", "https://lrclib.net").rstrip("/")
+LRCLIB_CLIENT = "MLP training (https://github.com/Purpleeds/MLP)"  # app name only, nothing personal
+_lrclib_last = 0.0
+
+
+def lrclib_get(path: str, params: dict):
+    """GET <LRCLIB>/api/<path> → JSON (None on 404). Requests are ≥ 0.6 s apart; 429 waits Retry-After."""
+    import urllib.error
+    import urllib.parse
+
+    global _lrclib_last
+    url = f"{LRCLIB}/api/{path}?{urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, '')})}"
+    for attempt in range(3):
+        time.sleep(max(0.0, _lrclib_last + 0.6 - time.time()))
+        _lrclib_last = time.time()
+        req = urllib.request.Request(url, headers={"Lrclib-Client": LRCLIB_CLIENT, "User-Agent": LRCLIB_CLIENT})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if e.code == 429 and attempt < 2:
+                time.sleep(min(60, float(e.headers.get("Retry-After") or 10)))
+                continue
+            raise
+    return None
+
+
+def clean_title(t: str) -> str:
+    """'Song (Official Video) [4K]' → 'Song' (bracketed extras that aren't part of the name)."""
+    t = re.sub(r"\s*[\(\[【（][^\)\]】）]*(official|video|audio|lyric|mv|m/v|hd|4k|remaster|visualizer|full ver)[^\)\]】）]*[\)\]】）]", "", t, flags=re.I)
+    return " ".join(t.split()).strip(" -")
+
+
+def find_synced_lyrics(artist: str, title: str, dur_ms: int) -> tuple[str | None, str]:
+    """LRCLIB synced lyrics for this song: exact lookup (±2 s), then search by title + artist / free text,
+    keeping results within 3 s of the audio's length. Returns (LRC text, why not)."""
+    secs = round(dur_ms / 1000)
+    title_c = clean_title(title)
+    tries = []
+    if artist and title_c:
+        rec = lrclib_get("get", {"artist_name": artist, "track_name": title_c, "duration": secs})
+        if rec and rec.get("syncedLyrics"):
+            return rec["syncedLyrics"], ""
+        tries.append(rec)
+        tries += lrclib_get("search", {"track_name": title_c, "artist_name": artist}) or []
+    tries += lrclib_get("search", {"q": f"{artist} {title_c}".strip()}) or []
+    close = [r for r in tries if r and abs((r.get("duration") or 0) - dur_ms / 1000) <= 3]
+    synced = [r for r in close if r.get("syncedLyrics")]
+    if synced:
+        return min(synced, key=lambda r: abs(r["duration"] - dur_ms / 1000))["syncedLyrics"], ""
+    if any(r.get("instrumental") for r in close):
+        return None, "LRCLIB lists it as instrumental"
+    if any(r.get("plainLyrics") for r in close):
+        return None, "LRCLIB only has untimed lyrics for it"
+    return None, f"no synced lyrics on LRCLIB for “{title_c}”" + (f" by {artist}" if artist else "") + " (rename the file “Artist - Title” if that's wrong)"
+
+
+def remove_file(p: Path) -> str:
+    """Into the Trash on a Mac (recoverable), else deleted. Returns where it went."""
+    trash = Path.home() / ".Trash"
+    if sys.platform == "darwin" and trash.is_dir():
+        dest = trash / p.name
+        if dest.exists():
+            dest = trash / f"{p.stem} {datetime.now().strftime('%H%M%S')}{p.suffix}"
+        shutil.move(str(p), str(dest))
+        return "Trash"
+    p.unlink()
+    return "deleted"
+
+
+def add_songs(data: Path, src: Path, move_done: bool = False, lookup: bool = True, remove_missing: bool = False) -> dict:
+    """Each audio file becomes songs/<title - artist [file]>/ with its lyrics: a same-named .lrc / .srt / .vtt
+    next to it, else (lookup) synced lyrics from LRCLIB, saved next to it as <name>.lrc.
+
+    remove_missing: a file that can't become a training song (no synced lyrics anywhere, unreadable, too
+    short) is removed together with its lyrics file, and listed under `removed`. Files that only failed
+    because LRCLIB couldn't be reached stay for the next try."""
+    added, skipped, found, removed = [], [], [], []
+
+    def skip(audio_p: Path, why: str, lyrics_p: Path | None = None, keep: bool = False) -> None:
+        if remove_missing and not keep:
+            try:
+                for q in (audio_p, lyrics_p):
+                    if q and q.exists():
+                        where = remove_file(q)
+                removed.append({"file": audio_p.name, "why": why, "to": where})
+                return
+            except OSError as e:
+                why += f" (couldn't remove it: {e})"
+        skipped.append(f"{audio_p.name}: {why}")
+
     done_dir = src / "added"
     files = sorted(p for p in src.rglob("*") if p.suffix.lower() in AUDIO_EXT and not p.name.startswith(".") and done_dir not in p.parents)
-    for audio_p in files:
+    for i, audio_p in enumerate(files):
+        emit("adding", n=i + 1, of=len(files), file=audio_p.name)
         lrc_p = next((q for q in (audio_p.with_suffix(e) for e in LYRICS_EXT + tuple(e.upper() for e in LYRICS_EXT)) if q.is_file()), None)
-        if lrc_p is None:
-            skipped.append(f"{audio_p.name}: no {audio_p.stem}.lrc / .srt / .vtt next to it")
+        if lrc_p is None and not lookup:
+            skip(audio_p, f"no {audio_p.stem}.lrc / .srt / .vtt next to it", keep=True)
             continue
         try:
             samples, tags = decode_16k(audio_p)
         except Exception as e:
-            skipped.append(f"{audio_p.name}: can't read the audio ({e})")
+            skip(audio_p, f"can't read the audio ({e})", lrc_p)
             continue
         dur = round(len(samples) * 1000 / SR)
-        lines = read_lyrics(lrc_p, dur)
-        if len(lines) < 4 or dur < 30_000:
-            skipped.append(f"{audio_p.name}: too short or fewer than 4 timed lines")
+        if dur < 30_000:
+            skip(audio_p, "shorter than 30 s", lrc_p)
             continue
         stem = audio_p.stem
         artist, title = (stem.split(" - ", 1) + [""])[:2] if " - " in stem else ("", stem)
         title = tags.get("title") or title or stem
         artist = tags.get("artist") or artist
+        lines = read_lyrics(lrc_p, dur) if lrc_p else []
+        given = lrc_p  # an unreadable lyrics file is moved / removed with the song too
+        if len(lines) < 4 and lookup:
+            why_file = f"{lrc_p.name} unreadable, " if lrc_p else ""
+            offline = False
+            try:
+                lrc, why = find_synced_lyrics(artist, title, dur)
+            except Exception as e:
+                lrc, why, offline = None, f"couldn't reach LRCLIB ({e}); it's tried again next time", True
+            if lrc:
+                lines = parse_lrc(lrc, dur)
+                saved = audio_p.with_suffix(".lrc")
+                if not saved.exists():
+                    saved.write_text(lrc, encoding="utf-8")
+                    lrc_p = saved
+                found.append(audio_p.name)
+            else:
+                skip(audio_p, why_file + why, lrc_p, keep=offline)
+                continue
+        if len(lines) < 4:
+            skip(audio_p, f"fewer than 4 timed lines in {lrc_p.name if lrc_p else 'the lyrics'}", lrc_p)
+            continue
         key = f"file:{base.stable_hash(audio_p.name + str(dur)):08x}"
         folder = data / "songs" / f"{safe_name(title + (' - ' + artist if artist else '')) or 'song'} [{key[5:]}]"
         folder.mkdir(parents=True, exist_ok=True)
@@ -202,9 +315,10 @@ def add_songs(data: Path, src: Path, move_done: bool = False) -> dict:
         added.append(folder.name)
         if move_done:
             done_dir.mkdir(exist_ok=True)
-            for p in (audio_p, lrc_p):
-                shutil.move(str(p), str(done_dir / p.name))
-    return {"added": added, "skipped": skipped}
+            for p in {audio_p, lrc_p, given} - {None}:
+                if p.exists():
+                    shutil.move(str(p), str(done_dir / p.name))
+    return {"added": added, "skipped": skipped, "lyricsFromLrclib": found, "removed": removed}
 
 
 # ---------------------------------------------------------------- model on any device
@@ -563,7 +677,7 @@ def run(args) -> int:
                 shutil.copy(model_file, dest)
                 current = {k: result[k] for k in ("at", "base", "songs", "trainSongs", "heldOutSongs", "metric", "baseError", "tunedError")}
                 # The app (Windows) resolves the model next to current.json, so a folder copied from a Mac works.
-                current.update({"path": str(dest), "file": dest.name, "adopted": True})
+                current.update({"path": str(dest), "file": dest.name, "adopted": True, "bytes": dest.stat().st_size, "sha256": sha256_file(dest)})
                 tmp = models / "current.json.tmp"
                 tmp.write_text(json.dumps(current, ensure_ascii=False, indent=1), encoding="utf-8")
                 os.replace(tmp, models / "current.json")
@@ -573,10 +687,132 @@ def run(args) -> int:
             result["exportError"] = str(e)
     if not args.keep_work:
         shutil.rmtree(work / "merged", ignore_errors=True)
+    if not args.smoke:
+        result.update(publish(data, stamp, result))
     (work / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     (data / "last-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     emit("result", **result)
     return 0
+
+
+# ---------------------------------------------------------------- Hugging Face: send results to the app
+HF_REPO_NAME = "mlp-whisper-tuned"
+
+
+def sha256_file(p: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def hf_config(data: Path) -> dict:
+    p = data / "hf.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    except ValueError:
+        return {}
+
+
+def hf_login(data: Path, token: str, public: bool) -> int:
+    """Save the token (in <data>/hf-cache, not your global one), create the model repo, remember it in hf.json."""
+    os.environ.setdefault("HF_HOME", str(data / "hf-cache"))
+    from huggingface_hub import HfApi, login
+
+    token = token.strip()
+    try:
+        who = HfApi(token=token).whoami()
+    except Exception as e:
+        emit("error", message=f"Hugging Face didn't accept that token ({type(e).__name__}). Copy it again from huggingface.co/settings/tokens.")
+        return 2
+    role = (who.get("auth", {}).get("accessToken", {}) or {}).get("role")
+    if role == "read":
+        emit("error", message="That token can only read. Make a token of type “Write” at huggingface.co/settings/tokens.")
+        return 2
+    login(token=token, add_to_git_credential=False)
+    repo = f"{who['name']}/{HF_REPO_NAME}"
+    try:
+        HfApi().create_repo(repo, private=not public, exist_ok=True)
+    except Exception as e:
+        emit("error", message=f"Couldn't create {repo}: {e}")
+        return 2
+    (data / "hf.json").write_text(json.dumps({"repo": repo, "private": not public}, indent=1), encoding="utf-8")
+    emit("hf", repo=repo, private=not public, user=who["name"])
+    return 0
+
+
+README = """---
+tags: [whisper, mlp-lyrics]
+---
+# MLP tuned Whisper
+
+Whisper large-v3-turbo fine-tuned (LoRA, merged) on the owner's own songs by MLP's "Train on my songs",
+converted for whisper.cpp. `current.json` names the adopted model (it beat the original on test songs);
+`runs/` holds each run's scores. The MLP app downloads the model named in `current.json`.
+"""
+
+
+def publish(data: Path, stamp: str, result: dict) -> dict:
+    """Upload this run's scores, and the model when it was adopted, to the Hugging Face repo in hf.json.
+
+    One commit: the model file and current.json arrive together, so the app never sees a current.json whose
+    model isn't there yet. A failed upload doesn't fail the run (`mlp_tune.py publish` retries it).
+    """
+    cfg = hf_config(data)
+    repo = cfg.get("repo")
+    if not repo:
+        return {}
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    summary = {k: v for k, v in result.items() if k not in ("examples", "exported", "model")}  # no lyrics text, no local paths
+    ops = [CommitOperationAdd(f"runs/{stamp}.json", json.dumps(summary, ensure_ascii=False, indent=1).encode("utf-8"))]
+    cur_p = data / "models" / "current.json"
+    if result.get("adopted") and cur_p.is_file():
+        cur = json.loads(cur_p.read_text(encoding="utf-8"))
+        model = Path(cur["path"])
+        remote = {k: v for k, v in cur.items() if k != "path"}
+        remote.setdefault("file", model.name)
+        remote.setdefault("bytes", model.stat().st_size)
+        remote.setdefault("sha256", sha256_file(model))
+        ops.append(CommitOperationAdd(f"models/{model.name}", str(model)))
+        ops.append(CommitOperationAdd("current.json", json.dumps(remote, ensure_ascii=False, indent=1).encode("utf-8")))
+        emit("stage", stage="upload", detail=f"Uploading the model to Hugging Face ({repo}, {model.stat().st_size / 1e9:.1f} GB)…")
+    else:
+        emit("stage", stage="upload", detail=f"Saving this run's scores to Hugging Face ({repo})…")
+    api = HfApi()
+    err = None
+    for wait in (0, 30, 120):
+        time.sleep(wait)
+        try:
+            api.create_repo(repo, private=cfg.get("private", False), exist_ok=True)
+            if not api.file_exists(repo, "README.md"):
+                ops.append(CommitOperationAdd("README.md", README.encode("utf-8")))
+            api.create_commit(repo, operations=ops, commit_message=f"MLP training run {stamp}" + (" (adopted)" if result.get("adopted") else ""))
+            return {"published": repo, "publishedModel": bool(result.get("adopted"))}
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            log(f"upload to {repo} failed: {err}")
+            ops = [o for o in ops if o.path_in_repo != "README.md"]
+    return {"publishError": err, "publishRepo": repo}
+
+
+def publish_again(data: Path) -> int:
+    """Retry the upload of the last run (e.g. after the Wi-Fi dropped)."""
+    p = data / "last-result.json"
+    if not p.is_file():
+        emit("error", message="No finished run yet.")
+        return 2
+    res = json.loads(p.read_text(encoding="utf-8"))
+    stamp = datetime.fromisoformat(res["at"]).astimezone().strftime("%Y%m%d-%H%M")
+    out = publish(data, stamp, res)
+    res.update(out)
+    res.pop("publishError", None) if "published" in out else None
+    p.write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
+    emit("result", **res)
+    return 0 if "published" in out else 1
 
 
 def find_quantize() -> Path | None:
@@ -596,8 +832,15 @@ def main() -> int:
     ad.add_argument("--data", required=True)
     ad.add_argument("--from", dest="src", required=True)
     ad.add_argument("--move", action="store_true", help="move added files into <from>/added")
+    ad.add_argument("--no-lookup", action="store_true", help="don't look up lyrics on LRCLIB for files without a lyrics file")
+    ad.add_argument("--remove-missing", action="store_true", help="remove files that can't become training songs (no synced lyrics found, unreadable); Mac: to the Trash")
     st = sub.add_parser("stats")
     st.add_argument("--data", required=True)
+    hl = sub.add_parser("hf-login", help="one time: Hugging Face token (read from stdin) → creates <you>/mlp-whisper-tuned")
+    hl.add_argument("--data", required=True)
+    hl.add_argument("--private", action="store_true", help="make the repo private (default: public, so the app needs no token)")
+    pb = sub.add_parser("publish", help="upload the last run (and its model when adopted) to Hugging Face again")
+    pb.add_argument("--data", required=True)
     r = sub.add_parser("run")
     r.add_argument("--data", required=True)
     r.add_argument("--max-hours", type=float, default=3.0)
@@ -617,12 +860,17 @@ def main() -> int:
     r.add_argument("--quantize", help="path to whisper-quantize (else found on PATH; without it the model stays f16)")
     a = ap.parse_args()
     if a.cmd == "add":
-        res = add_songs(Path(a.data).expanduser(), Path(a.src).expanduser(), a.move)
+        res = add_songs(Path(a.data).expanduser(), Path(a.src).expanduser(), a.move, not a.no_lookup, a.remove_missing)
         emit("added", **res)
         return 0
     if a.cmd == "stats":
         emit("stats", **base.stats(Path(a.data).expanduser()))
         return 0
+    if a.cmd == "hf-login":
+        return hf_login(Path(a.data).expanduser(), sys.stdin.readline(), not a.private)
+    if a.cmd == "publish":
+        os.environ.setdefault("HF_HOME", str(Path(a.data).expanduser() / "hf-cache"))
+        return publish_again(Path(a.data).expanduser())
     try:
         return run(a)
     except SystemExit as e:

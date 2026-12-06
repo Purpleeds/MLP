@@ -259,6 +259,8 @@ pub struct TrainingInfo {
     job: Option<JobInfo>,
     last_result: Option<Value>,
     model: Option<Value>,
+    /// a Hugging Face token is saved (for a private tuned-model repo)
+    hf_token: bool,
 }
 
 #[tauri::command]
@@ -286,6 +288,7 @@ pub async fn training_info(app: AppHandle, dir: String) -> TrainingInfo {
         held_out: held_n,
         bytes,
         env_ready: env_python(&d).is_file() && d.join("env").join(".mlp-ready").is_file(),
+        hf_token: hf_token(&app).is_some(),
         uv: find_uv().map(|p| p.display().to_string()),
         job: training_status(),
         last_result: read_json(&d.join("last-result.json")),
@@ -316,6 +319,184 @@ fn model_path(models: &Path, cur: &Value) -> Option<PathBuf> {
     let name = cur["file"].as_str().or_else(|| path.rsplit(['/', '\\']).next())?;
     let here = models.join(name);
     here.is_file().then_some(here)
+}
+
+// ---------------------------------------------------------------- tuned models from Hugging Face
+// A Mac (or another PC) that trains with `training/mlp_tune.py` uploads each adopted model to the
+// owner's Hugging Face repo (`<user>/mlp-whisper-tuned`): `current.json` + `models/<file>`, in one commit.
+// The app downloads it into `<training dir>/models/` and uses it like a model trained here.
+
+static HF_SYNCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn hf_token_file(app: &AppHandle) -> PathBuf {
+    crate::ai::ai_dir(app).join("hf-token")
+}
+
+/// HF_TOKEN, else the token saved in Settings (only needed for a private repo).
+fn hf_token(app: &AppHandle) -> Option<String> {
+    std::env::var("HF_TOKEN")
+        .ok()
+        .or_else(|| std::fs::read_to_string(hf_token_file(app)).ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// Save (or, when empty, forget) the Hugging Face token used to read a private model repo.
+#[tauri::command]
+pub fn training_hf_token(app: AppHandle, token: String) -> Result<(), String> {
+    let f = hf_token_file(&app);
+    let t = token.trim();
+    if t.is_empty() {
+        let _ = std::fs::remove_file(&f);
+        return Ok(());
+    }
+    if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err("that doesn't look like a Hugging Face token (hf_…)".into());
+    }
+    std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&f, t).map_err(|e| e.to_string())
+}
+
+/// "owner/name" with only the characters Hugging Face allows.
+fn valid_repo(repo: &str) -> bool {
+    let ok = |p: &str| !p.is_empty() && p.len() <= 96 && !p.starts_with('.') && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    matches!(repo.split('/').collect::<Vec<_>>()[..], [a, b] if ok(a) && ok(b))
+}
+
+/// A plain model file name from the remote current.json (it must not reach outside `models/`).
+fn valid_model_name(name: &str) -> bool {
+    name.len() <= 120 && name.ends_with(".bin") && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// Which of the two current.json is newer: (download it?, reason when not).
+fn hf_should_take(local: Option<&Value>, local_ok: bool, remote: &Value) -> (bool, &'static str) {
+    if remote["adopted"].as_bool() != Some(true) {
+        return (false, "none");
+    }
+    match local {
+        Some(l) if local_ok && l["file"].as_str().is_some() && l["file"] == remote["file"] => (false, "up-to-date"),
+        // ISO-8601 UTC times from the trainers compare as text
+        Some(l) if local_ok && l["at"].as_str().unwrap_or("") > remote["at"].as_str().unwrap_or("") => (false, "local-newer"),
+        _ => (true, ""),
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HfProgress {
+    received: u64,
+    total: u64,
+}
+
+async fn hf_get(client: &reqwest::Client, url: &str, token: Option<&str>) -> Result<reqwest::Response, String> {
+    let mut req = client.get(url);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let res = req.send().await.map_err(|e| format!("couldn't reach Hugging Face ({e})"))?;
+    match res.status().as_u16() {
+        200..=299 => Ok(res),
+        401 | 403 => Err("Hugging Face refused access: the repo is private, so paste your token below".into()),
+        404 => Err("not found on Hugging Face yet (no model adopted, or the repo name is wrong)".into()),
+        c => Err(format!("Hugging Face answered HTTP {c}")),
+    }
+}
+
+/// Fetch the newest adopted model from `repo` (Hugging Face) into `<training dir>/models/` when it's
+/// newer than the one there. Returns {status: up-to-date | local-newer | none | downloaded, model}.
+#[tauri::command]
+pub async fn training_hf_sync(app: AppHandle, dir: String, repo: String) -> Result<Value, String> {
+    use std::sync::atomic::Ordering;
+
+    let repo = repo.trim().trim_start_matches("https://huggingface.co/").trim_matches('/').to_string();
+    if !valid_repo(&repo) {
+        return Err("the repo should look like name/mlp-whisper-tuned".into());
+    }
+    if HF_SYNCING.swap(true, Ordering::SeqCst) {
+        return Err("already checking".into());
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            HF_SYNCING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _done = Done;
+    // HF_ENDPOINT: a mirror (same variable as huggingface_hub uses)
+    let endpoint = std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into());
+    let models = resolve_dir(&app, &dir).join("models");
+    let token = hf_token(&app);
+    let emit = |received, total| {
+        let _ = app.emit("training-hf", HfProgress { received, total });
+    };
+    let r = hf_fetch(&models, &endpoint, &repo, token.as_deref(), &emit).await;
+    emit(0, 0);
+    r
+}
+
+async fn hf_fetch(models: &Path, endpoint: &str, repo: &str, token: Option<&str>, progress: &(dyn Fn(u64, u64) + Sync)) -> Result<Value, String> {
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("MLP/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let base = format!("{}/{repo}/resolve/main", endpoint.trim_end_matches('/'));
+    let remote: Value = hf_get(&client, &format!("{base}/current.json"), token)
+        .await?
+        .json()
+        .await
+        .map_err(|e| format!("current.json on Hugging Face isn't readable ({e})"))?;
+    let local = read_json(&models.join("current.json"));
+    let local_ok = local.as_ref().is_some_and(|l| model_path(models, l).is_some());
+    let (take, why) = hf_should_take(local.as_ref(), local_ok, &remote);
+    if !take {
+        return Ok(serde_json::json!({ "status": why, "model": if local_ok { local } else { None } }));
+    }
+    let name = remote["file"].as_str().unwrap_or("").to_string();
+    if !valid_model_name(&name) {
+        return Err("current.json on Hugging Face names no usable model file".into());
+    }
+    std::fs::create_dir_all(models).map_err(|e| e.to_string())?;
+    let target = models.join(&name);
+    let want = remote["sha256"].as_str().map(str::to_lowercase);
+    let have_already = target.is_file() && want.as_deref().is_some_and(|w| crate::ai::file_sha256(&target).ok().as_deref() == Some(w));
+    if !have_already {
+        let part = models.join(format!("{name}.part"));
+        let res = hf_get(&client, &format!("{base}/models/{name}"), token).await?;
+        let total = res.content_length().unwrap_or(0);
+        let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        let (mut received, mut last) = (0u64, Instant::now());
+        let mut stream = res.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("the download broke off ({e}); it starts again on the next check"))?;
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
+            hash.update(&chunk);
+            received += chunk.len() as u64;
+            if last.elapsed() > Duration::from_millis(500) {
+                last = Instant::now();
+                progress(received, total);
+            }
+        }
+        drop(file);
+        if want.as_deref().is_some_and(|w| hex::encode(hash.finalize()) != w) {
+            let _ = std::fs::remove_file(&part);
+            return Err("the downloaded model was damaged (checksum mismatch); it's tried again on the next check".into());
+        }
+        std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
+    }
+    let mut cur = remote.clone();
+    cur["path"] = target.to_string_lossy().into_owned().into();
+    cur["from"] = format!("https://huggingface.co/{repo}").into();
+    let tmp = models.join("current.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&cur).unwrap_or_default()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, models.join("current.json")).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "status": "downloaded", "model": cur }))
 }
 
 #[tauri::command]
@@ -581,6 +762,88 @@ mod tests {
         let win = serde_json::json!({ "path": "D:\\MLP training\\models\\mine-20261206-0100.bin", "adopted": true });
         assert_eq!(model_path(&tmp, &win), Some(tmp.join("mine-20261206-0100.bin")));
         assert_eq!(model_path(&tmp, &serde_json::json!({ "path": "/gone/other.bin" })), None);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn hugging_face_names_are_checked() {
+        assert!(valid_repo("Someone/mlp-whisper-tuned"));
+        assert!(!valid_repo("a/b/c") && !valid_repo("../x") && !valid_repo("a/..") && !valid_repo("a b/c") && !valid_repo("x"));
+        assert!(valid_model_name("mine-20261206-0100.bin"));
+        assert!(!valid_model_name("../evil.bin") && !valid_model_name("sub/x.bin") && !valid_model_name("x.exe") && !valid_model_name(".bin"));
+    }
+
+    #[test]
+    fn hugging_face_model_only_replaces_older_ones() {
+        let remote = serde_json::json!({ "adopted": true, "file": "mine-2.bin", "at": "2026-12-06T10:00:00+00:00" });
+        let older = serde_json::json!({ "adopted": true, "file": "mine-1.bin", "at": "2026-12-01T10:00:00+00:00" });
+        let newer = serde_json::json!({ "adopted": true, "file": "mine-3.bin", "at": "2026-12-07T10:00:00+00:00" });
+        assert_eq!(hf_should_take(None, false, &remote), (true, ""));
+        assert_eq!(hf_should_take(Some(&older), true, &remote), (true, ""));
+        assert_eq!(hf_should_take(Some(&newer), true, &remote), (false, "local-newer"));
+        assert_eq!(hf_should_take(Some(&newer), false, &remote), (true, "")); // its file is gone
+        assert_eq!(hf_should_take(Some(&remote), true, &remote), (false, "up-to-date"));
+        assert_eq!(hf_should_take(None, false, &serde_json::json!({ "adopted": false })), (false, "none"));
+    }
+
+    /// A tiny HTTP server answering each request path with a fixed body (404 otherwise).
+    fn serve(files: Vec<(&'static str, Vec<u8>)>, requests: usize) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut c in l.incoming().take(requests).flatten() {
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                match files.iter().find(|(p, _)| *p == path) {
+                    Some((_, body)) => {
+                        let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = c.write_all(body);
+                    }
+                    None => {
+                        let _ = c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn model_from_hugging_face_is_downloaded_checked_and_used() {
+        use sha2::{Digest, Sha256};
+        let model = b"ggml model bytes".to_vec();
+        let sha = hex::encode(Sha256::digest(&model));
+        let cur = serde_json::json!({ "adopted": true, "file": "mine-20261206-0100.bin", "at": "2026-12-06T10:00:00+00:00", "sha256": sha, "tunedError": 0.3 });
+        let tmp = std::env::temp_dir().join(format!("mlp-hf-{}", now_unix()));
+        let models = tmp.join("models");
+        let srv = serve(
+            vec![
+                ("/me/mlp-whisper-tuned/resolve/main/current.json", cur.to_string().into_bytes()),
+                ("/me/mlp-whisper-tuned/resolve/main/models/mine-20261206-0100.bin", model.clone()),
+            ],
+            4,
+        );
+        let run = || tauri::async_runtime::block_on(hf_fetch(&models, &srv, "me/mlp-whisper-tuned", None, &|_, _| {}));
+        let r = run().unwrap();
+        assert_eq!(r["status"], "downloaded");
+        assert_eq!(std::fs::read(models.join("mine-20261206-0100.bin")).unwrap(), model);
+        let local = read_json(&models.join("current.json")).unwrap();
+        assert_eq!(model_path(&models, &local), Some(models.join("mine-20261206-0100.bin")));
+        // second check: nothing new
+        assert_eq!(run().unwrap()["status"], "up-to-date");
+        // a damaged download is thrown away
+        let bad = serde_json::json!({ "adopted": true, "file": "mine-2.bin", "at": "2026-12-07T10:00:00+00:00", "sha256": "00" });
+        let srv2 = serve(
+            vec![("/me/x/resolve/main/current.json", bad.to_string().into_bytes()), ("/me/x/resolve/main/models/mine-2.bin", b"junk".to_vec())],
+            2,
+        );
+        let e = tauri::async_runtime::block_on(hf_fetch(&models, &srv2, "me/x", None, &|_, _| {})).unwrap_err();
+        assert!(e.contains("checksum"), "{e}");
+        assert!(!models.join("mine-2.bin").exists() && !models.join("mine-2.bin.part").exists());
+        assert_eq!(read_json(&models.join("current.json")).unwrap()["file"], "mine-20261206-0100.bin");
         let _ = std::fs::remove_dir_all(tmp);
     }
 

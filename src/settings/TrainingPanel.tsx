@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { isTauri, platform } from "../core/platform";
 import { updateSettings, useSettings } from "../core/settings/store";
-import { forgetTunedCache } from "../core/ai/training";
+import { forgetTunedCache, syncTunedFromHf } from "../core/ai/training";
 
 interface Job {
   kind: string;
@@ -43,7 +43,8 @@ interface Info {
   uv: string | null;
   job: Job | null;
   lastResult: Result | null;
-  model: { path: string; baseError: number; tunedError: number; metric: string; at: string } | null;
+  model: { path: string; baseError: number; tunedError: number; metric: string; at: string; from?: string } | null;
+  hfToken: boolean;
 }
 
 /** Rough amount of singing a fine-tune needs before it's likely to help. */
@@ -56,6 +57,7 @@ export function TrainingPanel() {
   const [info, setInfo] = useState<Info | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [msg, setMsg] = useState("");
+  const [reload, setReload] = useState(0);
   const dir = s.ai.trainingDir;
 
   useEffect(() => {
@@ -74,7 +76,7 @@ export function TrainingPanel() {
       clearInterval(t);
       void off.then((f) => f());
     };
-  }, [dir]);
+  }, [dir, reload]);
 
   if (!isTauri()) return <p className="help">Available in the app.</p>;
   if (!info) return <p className="help">Loading…</p>;
@@ -177,7 +179,103 @@ export function TrainingPanel() {
           </span>
         </div>
       )}
+      <HfModels hasToken={info.hfToken} onChange={() => setReload((n) => n + 1)} />
       {msg && <p className="help">{msg}</p>}
     </div>
+  );
+}
+
+const HF_STATUS: Record<string, string> = {
+  downloaded: "Downloaded the newest model; AI lyrics use it from the next song.",
+  "up-to-date": "You have the newest model from there.",
+  "local-newer": "The model trained on this PC is newer, so it stays.",
+  none: "No model has been adopted there yet.",
+};
+
+/** Models trained on a Mac (training/mac/train.sh) arrive through the owner's Hugging Face repo. */
+function HfModels({ hasToken, onChange }: { hasToken: boolean; onChange: () => void }) {
+  const s = useSettings();
+  const [repo, setRepo] = useState(s.ai.tunedRepo);
+  const [status, setStatus] = useState("");
+  const [needToken, setNeedToken] = useState(false);
+  const [token, setToken] = useState("");
+  const [got, setGot] = useState<{ received: number; total: number } | null>(null);
+  useEffect(() => setRepo(s.ai.tunedRepo), [s.ai.tunedRepo]);
+  useEffect(() => {
+    const off = platform.on<{ received: number; total: number }>("training-hf", (p) => setGot(p.total || p.received ? p : null));
+    return () => void off.then((f) => f());
+  }, []);
+
+  const check = (cur = s) => {
+    const p = syncTunedFromHf(cur, true);
+    if (!p) return;
+    setStatus("Checking…");
+    p.then(
+      (r) => {
+        setStatus(HF_STATUS[r.status] ?? r.status);
+        setNeedToken(false);
+        onChange();
+      },
+      (e) => {
+        setStatus(String(e));
+        setNeedToken(/private|token/i.test(String(e)));
+      },
+    ).finally(() => setGot(null));
+  };
+  // Look once when the page opens (cheap: one small JSON file).
+  useEffect(() => {
+    if (s.ai.tunedRepo) check();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once
+  }, []);
+
+  const save = async () => {
+    const v = repo.trim().replace(/^https:\/\/huggingface\.co\//, "").replace(/\/+$/, "");
+    await updateSettings("ai.tunedRepo", v);
+    if (v) check({ ...s, ai: { ...s.ai, tunedRepo: v } });
+    else setStatus("");
+  };
+  const saveToken = () =>
+    void platform.invoke("training_hf_token", { token }).then(
+      () => (setToken(""), check()),
+      (e) => setStatus(String(e)),
+    );
+
+  return (
+    <>
+      <div className="capture-row">
+        <span className="capture-label">From Hugging Face</span>
+        <span className="inline">
+          <input
+            className="text"
+            placeholder="name/mlp-whisper-tuned"
+            value={repo}
+            spellCheck={false}
+            onChange={(e) => setRepo(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && void save()}
+          />
+          <button className="btn" onClick={() => void save()}>
+            {repo.trim() === s.ai.tunedRepo ? "Check now" : "Save"}
+          </button>
+        </span>
+      </div>
+      <p className="help">
+        {got
+          ? `Downloading the model… ${(got.received / 1e9).toFixed(2)}${got.total ? ` of ${(got.total / 1e9).toFixed(2)}` : ""} GB`
+          : status || "Models trained on your Mac (training/mac/train.sh) are uploaded there. Paste the repo name the Mac shows, and the newest adopted model is downloaded by itself (checked every 6 hours)."}
+      </p>
+      {(needToken || hasToken) && (
+        <div className="inline">
+          <input className="text" type="password" placeholder={hasToken ? "token saved (paste a new one to replace)" : "hf_… (read token for a private repo)"} value={token} onChange={(e) => setToken(e.target.value)} />
+          <button className="btn" disabled={!token.trim()} onClick={saveToken}>
+            Save token
+          </button>
+          {hasToken && (
+            <button className="btn" onClick={() => void platform.invoke("training_hf_token", { token: "" }).then(onChange)}>
+              Forget token
+            </button>
+          )}
+        </div>
+      )}
+    </>
   );
 }

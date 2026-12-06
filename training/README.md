@@ -65,13 +65,17 @@ Progress is printed as JSON lines (`stage`, `progress`, `measure`, `result`, `er
 `mlp_tune.py` runs the same data, split, LoRA and export on NVIDIA (CUDA), Apple Silicon (MPS) or the CPU,
 and adds check songs (2 training songs measured every half pass), keeps the best version, stops early when
 a check is more than 30 % above the best (`--stop-above`), and compares the best version with the original
-on the test songs before adopting it. `add` turns audio files + same-named `.lrc`, `.srt` or `.vtt` lyrics
-(`Song.mp3` + `Song.srt`; each subtitle = one line with its start and end) into training songs.
+on the test songs before adopting it. `add` turns audio files into training songs: lyrics from a same-named
+`.lrc`, `.srt` or `.vtt` (each subtitle = one line with its start and end), else synced lyrics looked up on
+LRCLIB (saved as `.lrc`); `--remove-missing` removes files whose lyrics can't be found (Mac: to the Trash).
+With `hf.json` (`mlp_tune.py hf-login`, token on stdin) every run's scores, and an adopted model, are
+uploaded to `<user>/mlp-whisper-tuned` on Hugging Face in one commit; the app's Settings → Train on my
+songs → "From Hugging Face" downloads the newest adopted model (`training_hf_sync`, every 6 h).
 `dashboard.py <log>` draws its JSON-lines log live in the terminal (needs `rich`; `add` needs `av`).
 
 ```
 uv pip install --python <env>\Scripts\python.exe rich av
-<env>\Scripts\python.exe training/mlp_tune.py add --data "<folder>" --from "<folder>\add" --move
+<env>\Scripts\python.exe training/mlp_tune.py add --data "<folder>" --from "<folder>\add" --move --remove-missing
 <env>\Scripts\python.exe training/mlp_tune.py run --data "<folder>" --max-hours 3 > "<folder>\runs\latest.log"
 <env>\Scripts\python.exe training/dashboard.py "<folder>\runs\latest.log"
 ```

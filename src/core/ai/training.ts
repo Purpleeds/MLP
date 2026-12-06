@@ -134,9 +134,42 @@ export interface TunedModel {
 
 let tunedCache: { dir: string; at: number; model: TunedModel | null } | null = null;
 
+// ---------- models trained on another computer (a Mac), shared through Hugging Face ----------
+export interface HfSync {
+  status: "up-to-date" | "local-newer" | "none" | "downloaded";
+  model: (TunedModel & { at?: string; from?: string }) | null;
+}
+/** How often the app looks for a newer model on Hugging Face (also when Settings → Train opens). */
+export const HF_CHECK_MS = 6 * 3600_000;
+let hfLast = 0;
+let hfRunning: Promise<HfSync> | null = null;
+
+/** Download the newest adopted model from the Hugging Face repo when it's newer than the one here. */
+export function syncTunedFromHf(s: Settings, force = false): Promise<HfSync> | null {
+  const repo = s.ai.tunedRepo.trim();
+  if (!isTauri() || !repo) return null;
+  if (hfRunning) return hfRunning;
+  if (!force && Date.now() - hfLast < HF_CHECK_MS) return null;
+  hfLast = Date.now();
+  hfRunning = platform
+    .invoke<HfSync>("training_hf_sync", { dir: s.ai.trainingDir, repo })
+    .then((r) => {
+      if (!r) throw new Error("not available in this build");
+      if (r.status === "downloaded") {
+        forgetTunedCache();
+        platform.log(`[training] new tuned model from ${repo}`);
+      }
+      return r;
+    })
+    .finally(() => (hfRunning = null));
+  return hfRunning;
+}
+
 /** The adopted tuned model's file, if training produced one that beat the original (cached 30 s). */
 export async function tunedModelFor(s: Settings): Promise<string | null> {
   if (!isTauri()) return null;
+  // Not awaited: this song uses what's here; a newer model from Hugging Face is used once it's in.
+  syncTunedFromHf(s)?.catch((e) => platform.log(`[training] Hugging Face: ${e}`));
   const dir = s.ai.trainingDir;
   if (!tunedCache || tunedCache.dir !== dir || Date.now() - tunedCache.at > 30_000) {
     const model = await platform.invoke<TunedModel | null>("training_model", { dir }).catch(() => null);
