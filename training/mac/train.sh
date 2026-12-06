@@ -59,9 +59,9 @@ watch() {
     echo "No run yet. Start one with: bash \"$HERE/train.sh\"" >&2
     exit 1
   fi
-  # Room for every panel (each song, this computer, settings): grow the Terminal window to 150 × 50 if smaller.
-  if [ -t 1 ] && [ "$(tput cols 2>/dev/null || echo 200)" -lt 150 -o "$(tput lines 2>/dev/null || echo 60)" -lt 50 ]; then
-    printf '\033[8;50;150t'
+  # Room for every panel (each song, this computer, settings): grow the Terminal window to 160 × 56 if smaller.
+  if [ -t 1 ] && [ "$(tput cols 2>/dev/null || echo 200)" -lt 160 -o "$(tput lines 2>/dev/null || echo 60)" -lt 56 ]; then
+    printf '\033[8;56;160t'
     sleep 0.3
   fi
   "$PY" "$SRC/dashboard.py" "$LOG" || true

@@ -62,7 +62,7 @@ the Mac and pauses training. A MacBook Air has no fan, so it slows down a bit on
 
 ## 3. The live view
 
-The view grows the Terminal window to 150 × 50 so everything fits; in a smaller window it leaves out the
+The view grows the Terminal window to 160 × 56 so everything fits; in a smaller window it leaves out the
 bottom row (songs, this computer, settings).
 
 - **Now**: step and progress bar, passes through the data, train loss (and its trend), learning rate
@@ -74,6 +74,11 @@ bottom row (songs, this computer, settings).
   for every check: ★ = best so far, yellow dots = the original model, red dashes = the early-stop line.
 - **Early stop**: training stops when a check is more than 30 % above the best check (e.g. best 50 % →
   stops above 65 %). Otherwise it runs until the planned passes or the time limit.
+- **Training songs**: every song it learns from, with its progress through the current pass (clips done
+  of its clips), how many times each of its clips has been heard so far (×3.0 = three times), and its
+  recent loss (yellow = much harder than the others, green = much easier). ▶ marks the songs in the step
+  running now, with the part of the song (e.g. 1:12–1:39); then come the songs started this pass, the ones
+  still waiting and the finished ones (✓).
 - **Songs**: each check song's error for the original model, the best version and the last check
   (green = better than the original), the list of best versions so far (check, step, error, when), and
   the test songs' error with the original model. At the end it turns into the test-song table: original

@@ -224,7 +224,7 @@ def now_panel(s: State, compact: bool = False) -> Panel:
         nxt = p.get("nextCheck")
         if nxt and s.stage == "train":
             took = p.get("checkS")
-            tbl.add_row("Next check", Text(f"in {nxt} step{'s' if nxt != 1 else ''}") + Text(f"  (~{dur(nxt * (sps or 0))}; a check takes {dur(took)})" if sps and took else "", style="dim"))
+            tbl.add_row("Next check", Text(f"in {nxt} step{'s' if nxt != 1 else ''}") + Text(f"  (~{dur(nxt * (sps or 0))}; check takes {dur(took)})" if sps and took else "", style="dim"))
         if p.get("skipped"):
             tbl.add_row("Skipped", Text(f"{p['skipped']} batches (loss wasn't a number)", style="yellow"))
         tbl.add_row("Elapsed", dur(p.get("elapsedS")))
@@ -530,6 +530,52 @@ def song_errors(e: dict | None) -> dict:
     return {r.get("song"): r.get("error") for r in (e or {}).get("songs", []) if isinstance(r, dict)}
 
 
+def clock(ms) -> str:
+    sec = int((ms or 0) // 1000)
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def training_songs_panel(s: State, rows: int) -> Panel:
+    """Each training song this pass: clips done of its clips, times each clip was heard, recent loss; ▶ = in the current step."""
+    p = s.progress
+    per = p.get("perSong") or []
+    if not per:
+        return Panel(Text("Each training song's progress shows once training starts.", style="dim"), title="Training songs", title_align="left", padding=(0, 1))
+    now = {}
+    for c in p.get("now") or []:
+        now.setdefault(c.get("song"), []).append(f"{clock(c.get('from'))}–{clock(c.get('to'))}")
+    rows_ = [{"song": r[0], "done": r[1], "clips": r[2], "heard": r[3], "loss": r[4]} for r in per if isinstance(r, list) and len(r) >= 5]
+    for r in rows_:
+        r["state"] = 0 if r["song"] in now else (1 if 0 < r["done"] < r["clips"] else (2 if r["done"] == 0 else 3))
+    rows_.sort(key=lambda r: (r["state"], -r["done"] / max(1, r["clips"]), r["song"] or ""))
+    done = sum(r["done"] >= r["clips"] for r in rows_)
+    waiting = sum(r["done"] == 0 for r in rows_)
+    losses = sorted(r["loss"] for r in rows_ if isinstance(r["loss"], (int, float)))
+    mid = losses[len(losses) // 2] if losses else None
+    t = Table.grid(padding=(0, 1))
+    t.add_column(no_wrap=True)
+    t.add_column(no_wrap=True, overflow="ellipsis", max_width=24, min_width=12)
+    t.add_column(no_wrap=True)
+    t.add_column(no_wrap=True, justify="right")
+    t.add_column(no_wrap=True, justify="right")
+    t.add_column(no_wrap=True, overflow="ellipsis")
+    t.add_row(Text(""), Text("song", style="dim"), Text("this pass", style="dim"), Text("heard", style="dim"), Text("loss", style="dim"), Text("", style="dim"))
+    show = rows_[: max(1, rows - 2)]
+    for r in show:
+        frac = r["done"] / max(1, r["clips"])
+        mark = {0: Text("▶", style="bold cyan"), 1: Text("·", style="cyan"), 2: Text(" "), 3: Text("✓", style="green")}[r["state"]]
+        bar = Text("█" * round(frac * 8), style="cyan" if frac < 1 else "green") + Text("░" * (8 - round(frac * 8)), style="dim")
+        loss = r["loss"]
+        ls = "" if mid is None or loss is None else ("yellow" if loss > mid * 1.5 else ("green" if loss < mid * 0.67 else ""))
+        extra = Text(" ".join(now.get(r["song"], [])), style="cyan") if r["state"] == 0 else Text("")
+        t.add_row(mark, Text(r["song"] or "?", style="bold" if r["state"] == 0 else ""), bar + Text(f" {r['done']}/{r['clips']}"), f"×{r['heard'] / max(1, r['clips']):.1f}",
+                  Text("–" if loss is None else f"{loss:.2f}", style=ls), extra)
+    if len(rows_) > len(show):
+        t.add_row("", Text(f"… {len(rows_) - len(show)} more", style="dim"), "", "", "", "")
+    title = f"Training songs · this pass: {done} done, {len(rows_) - done - waiting} started, {waiting} waiting"
+    return Panel(t, title=title, title_align="left", padding=(0, 1))
+
+
 def songs_panel(s: State, rows: int) -> Panel:
     tuned = s.measures.get("tuned")
     if tuned and tuned.get("songs"):  # the end: every test song, original → tuned
@@ -602,7 +648,13 @@ def render(s: State, console: Console) -> Layout:
     lay.split_column(*parts)
     mid_h = h - 4 - 6 - rem_h - (extra_h if full else 0)
     if w >= 110:
-        lay["mid"].split_row(Layout(now_panel(s, compact=not full), size=62), Layout(checks_panel(s, w - 62, mid_h)))
+        left = Layout(name="left", size=62)
+        lay["mid"].split_row(left, Layout(checks_panel(s, w - 62, mid_h)))
+        now_h = 15 if s.progress else 6
+        if full and s.progress.get("perSong") and mid_h - now_h >= 6:
+            left.split_column(Layout(now_panel(s, compact=False), size=now_h), Layout(training_songs_panel(s, mid_h - now_h - 2)))
+        else:
+            left.update(now_panel(s, compact=not full))
     else:
         lay["mid"].split_column(Layout(now_panel(s, compact=True), size=10), Layout(checks_panel(s, w, mid_h - 10)))
     if full:

@@ -400,8 +400,10 @@ class Env(base.Env):
             out = self.model.generate(input_features=feats, language=lang, task="transcribe", num_beams=1, max_new_tokens=220, use_cache=True)
         return [t.strip() for t in self.tok.batch_decode(out, skip_special_tokens=True)]
 
-    def loss(self, feats, labels):
-        """Cross-entropy computed in float32 (fp16 / bf16 logits overflow or lose precision)."""
+    def loss(self, feats, labels, per_clip: bool = False):
+        """Cross-entropy computed in float32 (fp16 / bf16 logits overflow or lose precision).
+
+        per_clip: also return each clip's own loss (for the live view's per-song progress)."""
         torch = self.torch
         from transformers.models.whisper.modeling_whisper import shift_tokens_right
 
@@ -409,7 +411,12 @@ class Env(base.Env):
         dec_in = shift_tokens_right(labels.masked_fill(labels == -100, cfg.pad_token_id), cfg.pad_token_id, cfg.decoder_start_token_id)
         with self.autocast():
             logits = self.model(input_features=feats, decoder_input_ids=dec_in).logits
-        return torch.nn.functional.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), labels.reshape(-1), ignore_index=-100)
+        ce = torch.nn.functional.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), labels.reshape(-1), ignore_index=-100, reduction="none").reshape(labels.shape)
+        tokens = (labels != -100).sum(1)
+        loss = ce.sum() / tokens.sum().clamp(min=1)  # = the mean over all label tokens of the batch
+        if per_clip:
+            return loss, (ce.detach().sum(1) / tokens.clamp(min=1)).tolist()
+        return loss
 
     def memory_gb(self) -> float | None:
         torch = self.torch
@@ -609,12 +616,19 @@ def run(args) -> int:
     stopped = "done"
     check_time = 0.0
     clips_seen, skipped = 0, 0
+    # per training song: clips, done this pass, heard in total, recent loss (for the live view)
+    per_song = {}
+    for w in train_w:
+        r = per_song.setdefault(w["song"], {"song": song_name(by_id[w["song"]]), "clips": 0, "done": 0, "heard": 0, "loss": None})
+        r["clips"] += 1
     step_times: list[float] = []  # wall time of the last steps, checks left out
     t_last = time.time()
     done = False
     for ep in range(epochs):
         order = train_w[:]
         random.shuffle(order)
+        for r in per_song.values():
+            r["done"] = 0
         for i in range(0, len(order), bs):
             part = order[i : i + bs]
             feats, labels = [], []
@@ -627,7 +641,7 @@ def run(args) -> int:
             lab = torch.full((len(labels), width), -100, dtype=torch.long)
             for k, l in enumerate(labels):
                 lab[k, : len(l)] = torch.tensor(l)
-            loss = env.loss(torch.cat(feats), lab.to(env.dev))
+            loss, clip_losses = env.loss(torch.cat(feats), lab.to(env.dev), per_clip=True)
             if not math.isfinite(loss.item()):
                 opt.zero_grad(set_to_none=True)
                 skipped += 1
@@ -636,6 +650,13 @@ def run(args) -> int:
             (loss / accum).backward()
             losses.append(loss.item())
             clips_seen += len(part)
+            for w, cl in zip(part, clip_losses):
+                r = per_song[w["song"]]
+                r["done"] += 1
+                r["heard"] += 1
+                if math.isfinite(cl):
+                    r["loss"] = round(cl if r["loss"] is None else 0.7 * r["loss"] + 0.3 * cl, 4)
+            now_clips = [{"song": per_song[w["song"]]["song"], "from": w["from"], "to": w["to"]} for w in part]
             micro += 1
             if micro % accum and i + bs < len(order):
                 continue
@@ -670,6 +691,8 @@ def run(args) -> int:
                 skipped=skipped,
                 nextCheck=(check_every - step % check_every) % check_every or check_every if chk_w else None,
                 checkS=round(check_time / check_n, 1) if check_n else None,
+                now=now_clips,
+                perSong=[[r["song"], r["done"], r["clips"], r["heard"], r["loss"]] for r in per_song.values()],
             )
             last = step >= steps_planned
             if chk_w and (step % check_every == 0 or last):
