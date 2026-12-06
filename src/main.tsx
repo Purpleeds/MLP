@@ -25,6 +25,12 @@ void initSettings().finally(async () => {
   if (!isSettings) {
     const hidden = await platform.invoke<boolean>("launched_hidden").catch(() => false);
     (window as { __mlpHidden?: boolean }).__mlpHidden = !!hidden;
-    if (!hidden) requestAnimationFrame(() => requestAnimationFrame(() => void platform.show()));
+    if (!hidden) {
+      // WebKitGTK (Linux) runs no animation frames while the window is hidden → also show after 600 ms.
+      let shown = false;
+      const show = () => { if (!shown) { shown = true; void platform.show(); } };
+      requestAnimationFrame(() => requestAnimationFrame(show));
+      setTimeout(show, 600);
+    }
   }
 });
