@@ -185,6 +185,26 @@ def lrclib_get(path: str, params: dict):
     return None
 
 
+_ID = r"[\[\(\{]\s*([A-Za-z0-9_-]{5,20})\s*[\]\)\}]"
+
+
+def strip_ids(name: str) -> str:
+    """Download junk out of a file name: bracketed IDs like "[31GFU3]" / "[dQw4w9WgXcQ]" (letters and digits,
+    no spaces), with any number string right after them, and a long number string at the end. Real parts
+    like "(feat. X)", "(2019)" or "[MV]" stay."""
+
+    def is_id(m: re.Match) -> bool:
+        c = m.group(1)
+        digits = sum(ch.isdigit() for ch in c)
+        mixed = any(ch.isupper() for ch in c) and any(ch.islower() for ch in c)
+        return any(ch.isalpha() for ch in c) and (digits >= 2 or (len(c) == 11 and mixed))
+
+    out = re.sub(_ID + r"(?:[\s_.-]*\d+)?", lambda m: " " if is_id(m) else m.group(0), name)
+    out = re.sub(r"[\s_.-]+\d{6,}\s*$", "", out)
+    out = " ".join(out.split()).strip(" -_.")
+    return out or name
+
+
 def clean_title(t: str) -> str:
     """'Song (Official Video) [4K]' → 'Song' (bracketed extras that aren't part of the name)."""
     t = re.sub(r"\s*[\(\[【（][^\)\]】）]*(official|video|audio|lyric|mv|m/v|hd|4k|remaster|visualizer|full ver)[^\)\]】）]*[\)\]】）]", "", t, flags=re.I)
@@ -266,10 +286,10 @@ def add_songs(data: Path, src: Path, move_done: bool = False, lookup: bool = Tru
         if dur < 30_000:
             skip(audio_p, "shorter than 30 s", lrc_p)
             continue
-        stem = audio_p.stem
+        stem = strip_ids(audio_p.stem)
         artist, title = (stem.split(" - ", 1) + [""])[:2] if " - " in stem else ("", stem)
-        title = tags.get("title") or title or stem
-        artist = tags.get("artist") or artist
+        title = strip_ids(tags.get("title") or title or stem)
+        artist = strip_ids(tags.get("artist") or artist) if (tags.get("artist") or artist) else ""
         lines = read_lyrics(lrc_p, dur) if lrc_p else []
         given = lrc_p  # an unreadable lyrics file is moved / removed with the song too
         if len(lines) < 4 and lookup:

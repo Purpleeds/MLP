@@ -19,7 +19,8 @@ of two ways:
 - **Just the songs.** Drop audio files (mp3, m4a, flac, wav…) into `~/MLP training/add`. When training
   starts, each one gets its synced lyrics from LRCLIB (the lyrics database the app uses), found by artist,
   title and length; the lyrics are saved next to it as `.lrc`. Name files `Artist - Title.mp3` if they have
-  no tags. Songs whose synced lyrics can't be found (or whose audio can't be read) are **moved to the
+  no tags. Download junk in names is ignored: IDs like `[31GFU3]` or `[dQw4w9WgXcQ]` and number strings
+  after them (`(feat. X)`, `(2019)`, `[MV]` stay). Songs whose synced lyrics can't be found (or whose audio can't be read) are **moved to the
   Trash** and listed in red in the live view, with the reason; only songs skipped because the internet
   was down stay for the next try. Added songs move to `add/added`.
   If you have your own timed lyrics, put them next to the song under the same name (`Song.lrc`,
