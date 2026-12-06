@@ -5,11 +5,14 @@
     python dashboard.py LOG --once     # draw once and exit (e.g. for a finished run)
 
 Works with logs of mlp_tune.py (checks, best, early stop) and of mlp_train.py (the app's trainer).
+With a big enough window (about 135 × 40) it also shows each song's error, the computer's load (memory,
+CPU, heat, battery) and the run's settings. `psutil` adds memory / CPU / battery; without it those show "–".
 """
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -34,6 +37,7 @@ class State:
         self.progress: dict = {}
         self.losses: list[float] = []
         self.checks: list[dict] = []
+        self.bests: list[dict] = []
         self.measures: dict = {}
         self.early: dict | None = None
         self.result: dict | None = None
@@ -71,6 +75,8 @@ class State:
             if isinstance(err, (int, float)):
                 err = err / 100 if err > 1.5 else err
                 self.checks.append({**e, "error": err})
+        elif ev == "best":
+            self.bests.append(e)
         elif ev == "measure":
             self.measures[e.get("which", "?")] = e
         elif ev == "early-stop":
@@ -98,7 +104,9 @@ def dur(s) -> str:
         return "–"
     s = int(s)
     h, m = divmod(s // 60, 60)
-    return f"{h} h {m:02d} min" if h else f"{m} min {s % 60:02d} s"
+    if h:
+        return f"{h} h {m:02d} min"
+    return f"{m} min {s % 60:02d} s" if m else f"{s} s"
 
 
 def sparkline(vals: list[float], width: int) -> Text:
@@ -165,7 +173,7 @@ def chart(checks: list[dict], original: float | None, limit: float | None, width
 
 
 # ---------------------------------------------------------------- panels
-def header(s: State) -> Panel:
+def header(s: State, hint: bool = False) -> Panel:
     st = s.setup
     bits = []
     if st:
@@ -173,19 +181,21 @@ def header(s: State) -> Panel:
         bits.append(f"{dev} · {st.get('dtype')} · {str(st.get('model', '')).split('/')[-1]}")
         bits.append(f"{len(st.get('trainSongs', []))} training songs · {len(st.get('checkSongs', []))} check · {len(st.get('testSongs', []))} test")
     stage_style = {"failed": "bold red", "done": "bold green"}.get(s.stage, "bold cyan")
-    t = Text()
+    t = Text(no_wrap=True, overflow="ellipsis")
     t.append("MLP · Train on my songs   ", style="bold")
     t.append(s.stage.upper(), style=stage_style)
-    t.append(f"   {s.detail}\n", style="")
-    t.append("   ".join(bits), style="dim")
-    return Panel(t, padding=(0, 1))
+    t.append(f"   {s.detail}", style="")
+    t2 = Text("   ".join(bits), style="dim", no_wrap=True, overflow="ellipsis")
+    if hint:
+        t2.append("   · a bigger window shows more", style="dim italic")
+    return Panel(Group(t, t2), padding=(0, 1))
 
 
-def now_panel(s: State) -> Panel:
+def now_panel(s: State, compact: bool = False) -> Panel:
     p = s.progress
     tbl = Table.grid(padding=(0, 1))
-    tbl.add_column(style="dim", justify="right")
-    tbl.add_column()
+    tbl.add_column(style="dim", justify="right", no_wrap=True, min_width=17)
+    tbl.add_column(no_wrap=True, overflow="ellipsis")
     steps = p.get("steps") or s.train.get("steps")
     if p:
         bar = ProgressBar(total=steps or 1, completed=p.get("step", 0), width=26)
@@ -199,23 +209,42 @@ def now_panel(s: State) -> Panel:
             trend = f"  ({'down' if b < a else 'up'} {abs(b - a) / a * 100:.0f} % since start)" if a else ""
         tbl.add_row("Train loss", Text(f"{loss:.3f}" if isinstance(loss, (int, float)) else "–") + Text(trend, style="dim"))
         tbl.add_row("", sparkline(s.losses, 34))
+        lr = p.get("lr")
+        if isinstance(lr, (int, float)):
+            warm = s.train.get("warmSteps") or 0
+            phase = "warming up" if p.get("step", 0) <= warm else "easing off"
+            tbl.add_row("Learning rate", Text(f"{lr:.2e}") + Text(f"  ({phase})", style="dim"))
+        sps = p.get("secPerStep")
+        if sps:
+            per_update = (s.setup.get("batch") or 1) * (s.setup.get("accum") or 1)
+            tbl.add_row("Speed", Text(f"{sps:.1f} s per step") + Text(f"  ({per_update / sps * 60:.0f} clips a minute)", style="dim"))
+        seen, total = p.get("clipsSeen"), p.get("clipsTotal")
+        if seen is not None and total:
+            tbl.add_row("Clips heard", Text(f"{seen:,}") + Text(f"  ({seen / total:.1f} × each clip)", style="dim"))
+        nxt = p.get("nextCheck")
+        if nxt and s.stage == "train":
+            took = p.get("checkS")
+            tbl.add_row("Next check", Text(f"in {nxt} step{'s' if nxt != 1 else ''}") + Text(f"  (~{dur(nxt * (sps or 0))}; a check takes {dur(took)})" if sps and took else "", style="dim"))
+        if p.get("skipped"):
+            tbl.add_row("Skipped", Text(f"{p['skipped']} batches (loss wasn't a number)", style="yellow"))
         tbl.add_row("Elapsed", dur(p.get("elapsedS")))
         eta = p.get("etaS")
         by = p.get("etaBy")
         tbl.add_row("Time left", Text(dur(eta)) + Text(f"  ({by})" if by else "", style="dim") if s.stage == "train" else Text("–"))
-        if p.get("memGB"):
+        if compact and p.get("memGB"):
             tbl.add_row("GPU memory", f"{p['memGB']:.1f} GB")
     else:
         tbl.add_row("", Text("Training hasn't started yet (loading the model and measuring the original first).", style="dim"))
     st = s.setup
-    if st:
+    if st and compact:
         names = lambda k: ", ".join(st.get(k, [])) or "none"  # noqa: E731
         tbl.add_row("", "")
         tbl.add_row("Learning from", f"{len(st.get('trainSongs', []))} songs, {st.get('trainClips')} clips")
         tbl.add_row("Check songs", Text(names("checkSongs"), overflow="ellipsis", no_wrap=True))
         tbl.add_row("Test songs", Text(names("testSongs"), overflow="ellipsis", no_wrap=True))
         tbl.add_row("Time limit", f"{st.get('maxHours')} h · {st.get('batch')} clips × {st.get('accum')} per step")
-    tbl.add_row("", "")
+    elif st:
+        tbl.add_row("Learning from", f"{len(st.get('trainSongs', []))} songs, {st.get('trainClips')} clips")
     tbl.add_row("", Text("Ctrl+C closes this view; training keeps going.", style="dim"))
     return Panel(tbl, title="Now", title_align="left", padding=(0, 1))
 
@@ -228,7 +257,7 @@ def checks_panel(s: State, width: int, height: int) -> Panel:
     if best is None and s.checks:
         best = min(c["error"] for c in s.checks)
     stop_pct = s.setup.get("stopAbovePct", 30)
-    if limit is None and best is not None:
+    if limit is None and best is not None and stop_pct:
         limit = best * (1 + stop_pct / 100)
     body = [chart(s.checks, orig, limit, width - 4, max(5, height - 8))]
     info = Table.grid(padding=(0, 1))
@@ -248,6 +277,10 @@ def checks_panel(s: State, width: int, height: int) -> Panel:
         info.add_row("Early stop", Text(f"stops if a check goes above {pct(limit)} (best + {stop_pct:g} %)", style="") + Text(f" · {room * 100:.1f} points of room now", style="green" if room > 0 else "red"))
     elif not s.setup.get("checkSongs") and s.setup:
         info.add_row("Early stop", Text("off (fewer than 4 training songs, so no check songs)", style="dim"))
+    elif s.setup and not stop_pct:
+        info.add_row("Early stop", Text("off (settings); runs until the planned passes or the time limit", style="dim"))
+    if len(s.checks) > 1 and s.checks[-1].get("seconds"):
+        info.add_row("Each check", Text(f"takes {dur(s.checks[-1]['seconds'])}", style="dim"))
     body.append(info)
     metric = last.get("metric", "WER")
     title = f"Check songs · {'character' if metric == 'CER' else 'word'} error (lower is better)"
@@ -267,19 +300,21 @@ def bottom_panel(s: State) -> Panel:
         else:
             why = []
             if not r.get("better"):
-                why.append("it isn't at least 1 % better than the original")
+                why.append(f"it isn't at least {r.get('minGainPct', 1):g} % better than the original")
             if not r.get("enoughToJudge"):
                 why.append("too few test songs to judge (need 3)")
             if r.get("smoke"):
                 why.append("this was a smoke test")
             if r.get("note"):
-                why.append(r["note"])
+                why.append(r["note"].rstrip("."))
             t.append("Not adopted: " + ("; ".join(why) or "see the log") + ". The original model stays.\n", style="yellow")
         t.append(f"{r.get('steps')} steps, {r.get('checks', 0)} checks, stopped by: {r.get('stopped')}, {r.get('hours')} h", style="dim")
         if r.get("exportError"):
             t.append(f"\nExport failed: {r['exportError']}", style="red")
         if r.get("published"):
             t.append(f"\nSent to https://huggingface.co/{r['published']}" + (" (model + scores): the PC app downloads it by itself." if r.get("publishedModel") else " (scores)."), style="green")
+        elif r.get("uploadOff"):
+            t.append("\nUpload to Hugging Face is off in the settings; everything stayed on this computer.", style="dim")
         elif r.get("publishError"):
             t.append(f"\nUpload to Hugging Face failed ({r['publishError'][:120]}). Try again: bash train.sh upload", style="red")
         return Panel(t, title="Result", title_align="left", border_style="green" if r.get("adopted") else "yellow")
@@ -308,19 +343,273 @@ def removed_panel(s: State, rows: int) -> Panel:
     return Panel(tbl, title=f"Couldn't find lyrics for {len(s.removed)} song{'s' if len(s.removed) != 1 else ''}: {where}", title_align="left", border_style="red")
 
 
+# ---------------------------------------------------------------- this computer
+HEAT = {0: ("normal", "green"), 1: ("warm", "yellow"), 2: ("hot: the Mac slows down to cool off", "bold red"), 3: ("critical", "bold red")}
+
+
+class System:
+    """Memory, CPU, heat, battery and disk, sampled at most every 3 s (heat every 15 s)."""
+
+    def __init__(self) -> None:
+        self.at = 0.0
+        self.info: dict = {}
+        self.proc = None
+        self.pid = None
+        self.heat_at = 0.0
+        self.heat = None
+        self._therm = None
+
+    def sample(self, pid, data_dir) -> dict:
+        if time.time() - self.at < 3:
+            return self.info
+        self.at = time.time()
+        i: dict = {}
+        try:
+            import psutil
+
+            vm = psutil.virtual_memory()
+            i["ramUsed"], i["ramTotal"] = vm.total - vm.available, vm.total
+            i["swap"] = psutil.swap_memory().used
+            i["cpu"] = psutil.cpu_percent(interval=None)
+            if pid and pid != self.pid:
+                self.pid, self.proc = pid, None
+                try:
+                    self.proc = psutil.Process(pid)
+                    self.proc.cpu_percent(interval=None)
+                except psutil.Error:
+                    self.proc = None
+            if self.proc is not None:
+                try:
+                    with self.proc.oneshot():
+                        i["procCpu"] = self.proc.cpu_percent(interval=None) / max(1, psutil.cpu_count() or 1)
+                        i["procRss"] = self.proc.memory_info().rss
+                except psutil.Error:
+                    i["procGone"] = True
+            b = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
+            if b is not None:
+                i["battery"], i["plugged"] = b.percent, b.power_plugged
+        except ImportError:
+            i["noPsutil"] = True
+        if sys.platform == "darwin" and time.time() - self.heat_at > 15:
+            self.heat_at = time.time()
+            self.heat = self.mac_heat()
+        i["heat"] = self.heat
+        try:
+            i["diskFree"] = shutil.disk_usage(data_dir or Path.home()).free
+        except OSError:
+            pass
+        self.info = i
+        return i
+
+    def mac_heat(self):
+        """NSProcessInfo.thermalState (0 nominal … 3 critical) through the Objective-C runtime; no extra packages."""
+        try:
+            if self._therm is None:
+                import ctypes
+                import ctypes.util
+
+                objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc") or "/usr/lib/libobjc.A.dylib")
+                ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
+                objc.objc_getClass.restype = ctypes.c_void_p
+                objc.objc_getClass.argtypes = [ctypes.c_char_p]
+                objc.sel_registerName.restype = ctypes.c_void_p
+                objc.sel_registerName.argtypes = [ctypes.c_char_p]
+                addr = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+                get_obj = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(addr)
+                get_int = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(addr)
+                info = get_obj(objc.objc_getClass(b"NSProcessInfo"), objc.sel_registerName(b"processInfo"))
+                sel = objc.sel_registerName(b"thermalState")
+                self._therm = lambda: get_int(info, sel)
+            v = int(self._therm())
+            return v if v in HEAT else None
+        except Exception:
+            self._therm = False if self._therm is None else self._therm
+            return None
+
+
+SYSTEM = System()
+
+
+def gb(b) -> str:
+    return "–" if b is None else f"{b / 1e9:.1f} GB"
+
+
+def meter(frac: float, width: int = 10) -> Text:
+    frac = max(0.0, min(1.0, frac))
+    n = round(frac * width)
+    style = "green" if frac < 0.75 else ("yellow" if frac < 0.9 else "red")
+    return Text("█" * n, style=style) + Text("░" * (width - n), style="dim")
+
+
+def system_panel(s: State) -> Panel:
+    i = SYSTEM.sample(s.setup.get("pid"), s.setup.get("dataDir"))
+    t = Table.grid(padding=(0, 1))
+    t.add_column(style="dim", justify="right", no_wrap=True)
+    t.add_column(no_wrap=True, overflow="ellipsis")
+    if i.get("noPsutil"):
+        t.add_row("Memory", Text("– (needs psutil: bash train.sh setup)", style="dim"))
+    elif "ramTotal" in i:
+        frac = i["ramUsed"] / i["ramTotal"]
+        t.add_row("Memory", meter(frac) + Text(f" {gb(i['ramUsed'])} of {gb(i['ramTotal'])}"))
+        swap = i.get("swap") or 0
+        t.add_row("Swap", Text(gb(swap)) + (Text("  memory is tight: close other apps", style="yellow") if swap > 2e9 else Text("")))
+        if i.get("procGone"):
+            t.add_row("Trainer", Text("not running", style="yellow" if s.stage not in ("done", "failed") else "dim"))
+        elif "procRss" in i:
+            t.add_row("Trainer", f"{gb(i['procRss'])} · CPU {i.get('procCpu', 0):.0f} %")
+        t.add_row("All CPUs", f"{i.get('cpu', 0):.0f} %")
+    mem = s.progress.get("memGB")
+    if mem:
+        t.add_row("GPU memory", f"{mem:.1f} GB" + (" (shared with the Mac)" if s.setup.get("device") == "mps" else ""))
+    h = i.get("heat")
+    if h is not None:
+        word, style = HEAT[h]
+        t.add_row("Heat", Text(word, style=style))
+    elif sys.platform == "darwin":
+        t.add_row("Heat", Text("–", style="dim"))
+    if "battery" in i:
+        if i.get("plugged"):
+            t.add_row("Power", f"plugged in · {i['battery']:.0f} %")
+        else:
+            t.add_row("Power", Text(f"ON BATTERY · {i['battery']:.0f} %: plug in, training drains it fast", style="bold yellow"))
+    if "diskFree" in i:
+        free = i["diskFree"]
+        t.add_row("Disk free", Text(gb(free)) + (Text("  low: the model export needs ~3 GB", style="red") if free < 5e9 else Text("")))
+    return Panel(t, title="This computer", title_align="left", padding=(0, 1))
+
+
+SETTING_ROWS = [  # (label, settings.json key, how to show it)
+    ("Model", "model", lambda st, x: str(st.get("model", "")).split("/")[-1]),
+    ("Time limit", "hours", lambda st, x: f"{st.get('maxHours')} h"),
+    ("Learning rate", "lr", lambda st, x: f"{x.get('lr', 5e-5):g}"),
+    ("Adapter size", "rank", lambda st, x: f"rank {x.get('rank', 16)}"),
+    ("Clips per step", "batch", lambda st, x: f"{st.get('batch')} ({(st.get('batch') or 0) * (st.get('accum') or 0)} per update)"),
+    ("Passes", "passes", lambda st, x: str(x.get("passes", "auto")) + (f" ({st['_epochs']})" if x.get("passes") == "auto" and st.get("_epochs") else "")),
+    ("Checks", "checkEvery", lambda st, x: f"{len(st.get('checkSongs') or [])} songs, every {st.get('_checkEvery') or x.get('checkEvery', 'auto')} steps" if st.get("checkSongs") else "off"),
+    ("Early stop", "stopAbove", lambda st, x: f"{st.get('stopAbovePct'):g} % above best" if st.get("stopAbovePct") else "never"),
+    ("Use if better by", "minGain", lambda st, x: f"{x.get('minGainPct', 1):g} % on the test songs"),
+    ("Vary loudness", "varyLoudness", lambda st, x: "on" if x.get("varyLoudness", True) else "off"),
+    ("Number format", "dtype", lambda st, x: str(st.get("dtype"))),
+    ("Upload", "upload", lambda st, x: "to Hugging Face" if x.get("upload", True) else "off (stays here)"),
+]
+
+
+def settings_panel(s: State) -> Panel:
+    st = {**s.setup, "_epochs": s.train.get("epochs"), "_checkEvery": s.train.get("checkEvery")}
+    x = s.setup.get("settings") or {}
+    changed = set(st.get("changed") or [])
+    t = Table.grid(padding=(0, 1))
+    t.add_column(style="dim", justify="right", no_wrap=True, min_width=16)
+    t.add_column(no_wrap=True, overflow="ellipsis")
+    if not s.setup:
+        t.add_row("", Text("Shown once the trainer starts.", style="dim"))
+    else:
+        for label, key, fmt in SETTING_ROWS:
+            if key == "clipsPerUpdate":
+                continue
+            on = key in changed or (key == "batch" and "clipsPerUpdate" in changed)
+            try:
+                val = fmt(st, x)
+            except Exception:
+                val = "–"
+            t.add_row(label, Text(val, style="bold yellow") + Text(" ●", style="yellow") if on else Text(val))
+    foot = Text("● changed · change for the next run: bash train.sh settings", style="dim")
+    return Panel(Group(t, foot), title="Settings", title_align="left", padding=(0, 1))
+
+
+def _err_cell(v, ref=None) -> Text:
+    if v is None:
+        return Text("–", style="dim")
+    style = ""
+    if ref is not None:
+        style = "green" if v < ref - 0.0005 else ("red" if v > ref + 0.0005 else "")
+    return Text(pct(v), style=style)
+
+
+def song_errors(e: dict | None) -> dict:
+    return {r.get("song"): r.get("error") for r in (e or {}).get("songs", []) if isinstance(r, dict)}
+
+
+def songs_panel(s: State, rows: int) -> Panel:
+    tuned = s.measures.get("tuned")
+    if tuned and tuned.get("songs"):  # the end: every test song, original → tuned
+        orig = song_errors(s.measures.get("original"))
+        t = Table(box=None, padding=(0, 1), show_edge=False, header_style="dim")
+        t.add_column("Test song", no_wrap=True, overflow="ellipsis", max_width=30)
+        t.add_column("original", justify="right")
+        t.add_column("tuned", justify="right")
+        t.add_column("change", justify="right")
+        items = sorted(song_errors(tuned).items(), key=lambda kv: (kv[1] or 0) - (orig.get(kv[0]) or 0))
+        for name, v in items[: max(1, rows - 1)]:
+            o = orig.get(name)
+            d = None if v is None or o is None else v - o
+            t.add_row(name, _err_cell(o), _err_cell(v, o), Text("–" if d is None else f"{d * 100:+.1f}", style="green" if (d or 0) < 0 else ("red" if (d or 0) > 0 else "")))
+        if len(items) > rows - 1:
+            t.add_row(Text(f"… {len(items) - rows + 1} more", style="dim"), "", "", "")
+        return Panel(t, title="Each test song (lower is better)", title_align="left", padding=(0, 1))
+    body = []
+    real = [c for c in s.checks if not c.get("original")]
+    if s.checks and any(c.get("songs") for c in s.checks):
+        first = song_errors(s.checks[0]) if s.checks[0].get("original") else {}
+        last = song_errors(real[-1]) if real else {}
+        bc = real[-1].get("bestCheck") if real else None
+        best = next((song_errors(c) for c in s.checks if c.get("check") == bc), {}) if bc else {}
+        t = Table(box=None, padding=(0, 1), show_edge=False, header_style="dim")
+        t.add_column("Check song", no_wrap=True, overflow="ellipsis", max_width=26)
+        t.add_column("original", justify="right")
+        t.add_column(f"best (#{bc})" if bc else "best", justify="right")
+        t.add_column("last", justify="right")
+        for name in (first or last):
+            o = first.get(name)
+            t.add_row(name, _err_cell(o), _err_cell(best.get(name), o) if best else Text("–", style="dim"), _err_cell(last.get(name), o))
+        body.append(t)
+    elif s.setup and not s.setup.get("checkSongs"):
+        body.append(Text("No check songs (needs 4 or more training songs).", style="dim"))
+    else:
+        body.append(Text("Each check song's error shows after the first measurement.", style="dim"))
+    if s.bests:
+        h = Text()
+        h.append("\nBest versions so far\n", style="dim")
+        for b in s.bests[-max(1, min(4, rows - 6)) :]:
+            h.append("★ ", style="bold green")
+            h.append(f"check {b.get('check')} · step {b.get('step')} · {pct(b.get('error'))}")
+            if b.get("elapsedS"):
+                h.append(f" · after {dur(b['elapsedS'])}", style="dim")
+            h.append("\n")
+        body.append(h)
+    o = s.measures.get("original")
+    if o and o.get("songs"):
+        names = sorted(song_errors(o).items(), key=lambda kv: kv[0] or "")
+        line = Text("Test songs, original model: ", style="dim")
+        line.append(" · ".join(f"{n} {pct(v)}" for n, v in names[:6]) + (f" · +{len(names) - 6}" if len(names) > 6 else ""))
+        body.append(line)
+    return Panel(Group(*body), title="Songs", title_align="left", padding=(0, 1))
+
+
 def render(s: State, console: Console) -> Layout:
     w, h = console.size
     lay = Layout()
-    rem_rows = min(len(s.removed), 6, max(1, h // 6)) if s.removed else 0
-    parts = [Layout(header(s), size=4), Layout(name="mid"), Layout(bottom_panel(s), size=6)]
+    rem_rows = min(len(s.removed), 6, max(1, h // 8)) if s.removed else 0
+    rem_h = rem_rows + 2 + (len(s.removed) > rem_rows) if rem_rows else 0
+    extra_h = 14  # songs / this computer / settings
+    full = w >= 110 and h - 4 - 6 - rem_h - extra_h >= 16
+    parts = [Layout(header(s, hint=not full), size=4), Layout(name="mid")]
+    if full:
+        parts.append(Layout(name="extra", size=extra_h))
+    parts.append(Layout(bottom_panel(s), size=6))
     if rem_rows:
-        parts.append(Layout(removed_panel(s, rem_rows), size=rem_rows + 2 + (len(s.removed) > rem_rows)))
+        parts.append(Layout(removed_panel(s, rem_rows), size=rem_h))
     lay.split_column(*parts)
-    mid_h = max(10, h - 10 - (rem_rows + 3 if rem_rows else 0))
+    mid_h = h - 4 - 6 - rem_h - (extra_h if full else 0)
     if w >= 110:
-        lay["mid"].split_row(Layout(now_panel(s), size=58), Layout(checks_panel(s, w - 58, mid_h)))
+        lay["mid"].split_row(Layout(now_panel(s, compact=not full), size=62), Layout(checks_panel(s, w - 62, mid_h)))
     else:
-        lay["mid"].split_column(Layout(now_panel(s), size=10), Layout(checks_panel(s, w, mid_h - 10)))
+        lay["mid"].split_column(Layout(now_panel(s, compact=True), size=10), Layout(checks_panel(s, w, mid_h - 10)))
+    if full:
+        cols = [Layout(songs_panel(s, extra_h - 3), ratio=5), Layout(system_panel(s), ratio=4)]
+        if w >= 134:
+            cols.append(Layout(settings_panel(s), ratio=4))
+        lay["extra"].split_row(*cols)
     return lay
 
 

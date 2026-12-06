@@ -2,7 +2,8 @@
 # MLP "Train on my songs" on a Mac with Apple Silicon (M1 / M2 / M3 / M4).
 #
 #   bash train.sh            set up (first time), start training in the background, show the live view
-#   bash train.sh 5          same, with a 5-hour limit (default 3)
+#   bash train.sh 5          same, with a 5-hour limit this time (default: the settings, 3 h)
+#   bash train.sh settings   change the training settings (time limit, learning rate, early stop, upload…)
 #   bash train.sh watch      reopen the live view of the current / last run
 #   bash train.sh stop       stop the run (the best version so far is kept in runs/<date>/best-adapter.pt)
 #   bash train.sh stats      how many songs / hours of singing there are
@@ -32,7 +33,7 @@ setup() {
     exit 1
   fi
   mkdir -p "$DATA/songs" "$DATA/add" "$DATA/runs"
-  local stamp="$ENV/.mlp-setup-3"
+  local stamp="$ENV/.mlp-setup-4"
   [ -x "$PY" ] && [ -f "$stamp" ] && return
   say "Setting up (once, about 2 GB; a few minutes)…"
   local UV
@@ -45,7 +46,7 @@ setup() {
   fi
   "$UV" venv --allow-existing --python 3.12 "$ENV"
   # PyTorch from PyPI includes Apple's Metal (MPS) backend on Apple Silicon.
-  "$UV" pip install --python "$PY" torch -r "$SRC/requirements.txt" rich av
+  "$UV" pip install --python "$PY" torch -r "$SRC/requirements.txt" rich av psutil
   "$PY" - <<'EOF'
 import torch
 print("PyTorch", torch.__version__, "· Apple GPU (MPS):", "yes" if torch.backends.mps.is_available() else "NO")
@@ -57,6 +58,11 @@ watch() {
   if [ ! -f "$LOG" ]; then
     echo "No run yet. Start one with: bash \"$HERE/train.sh\"" >&2
     exit 1
+  fi
+  # Room for every panel (each song, this computer, settings): grow the Terminal window to 150 × 50 if smaller.
+  if [ -t 1 ] && [ "$(tput cols 2>/dev/null || echo 200)" -lt 150 -o "$(tput lines 2>/dev/null || echo 60)" -lt 50 ]; then
+    printf '\033[8;50;150t'
+    sleep 0.3
   fi
   "$PY" "$SRC/dashboard.py" "$LOG" || true
   if running; then
@@ -98,23 +104,48 @@ hf_connect() {
   fi
 }
 
+setting() { "$PY" "$SRC/train_settings.py" --data "$DATA" get "$1"; }
+
+settings_menu() { "$PY" "$SRC/train_settings.py" --data "$DATA"; }
+
+# Shows the settings for this run; S opens the menu (Enter or 5 s: start).
+confirm_settings() {
+  local hours="$1"
+  local line
+  line="$("$PY" "$SRC/train_settings.py" --data "$DATA" summary)"
+  [ -n "$hours" ] && line="$hours h limit (this time) · ${line#* h limit · }"
+  say "Settings: $line"
+  [ -t 0 ] || return 0
+  local k=""
+  read -r -s -n 1 -t 5 -p "Starting in 5 s. Press S to change the settings, Enter to start now. " k || true
+  echo
+  if [ "$k" = "s" ] || [ "$k" = "S" ]; then
+    settings_menu || true
+    say "Settings: $("$PY" "$SRC/train_settings.py" --data "$DATA" summary)"
+  fi
+}
+
 add_dropped() {
   if find "$DATA/add" -maxdepth 3 -type f \( -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.flac' -o -iname '*.wav' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.aac' -o -iname '*.aif*' -o -iname '*.wma' -o -iname '*.mp4' -o -iname '*.webm' \) -not -path '*/added/*' 2>/dev/null | grep -q .; then
     say "Adding the songs in $DATA/add (lyrics files next to them, else synced lyrics from LRCLIB)…"
     mkdir -p "$DATA/runs"
-    "$PY" "$SRC/mlp_tune.py" add --data "$DATA" --from "$DATA/add" --move --remove-missing | "$PY" "$HERE/show_added.py" "$DATA/runs/added.log"
+    local flags=()
+    [ "$(setting removeMissing)" = "true" ] && flags+=(--remove-missing)
+    [ "$(setting lookupLyrics)" = "true" ] || flags+=(--no-lookup)
+    "$PY" "$SRC/mlp_tune.py" add --data "$DATA" --from "$DATA/add" --move ${flags[@]+"${flags[@]}"} | "$PY" "$HERE/show_added.py" "$DATA/runs/added.log"
   fi
 }
 
 start() {
-  local hours="$1"
+  local hours="$1"  # empty: the time limit from the settings
   shift
   if running; then
     say "A run is already going; showing it."
     watch
     return
   fi
-  hf_connect
+  confirm_settings "$hours"
+  [ "$(setting upload)" = "true" ] && hf_connect
   add_dropped
   local n
   n="$(find "$DATA/songs" -mindepth 2 -maxdepth 2 -name song.json 2>/dev/null | wc -l | tr -d ' ')"
@@ -132,9 +163,11 @@ start() {
   export PYTORCH_ENABLE_MPS_FALLBACK=1
   export HF_HOME="$DATA/hf-cache" HF_HUB_DISABLE_TELEMETRY=1
   # caffeinate -i: no idle sleep while the trainer runs (keep the lid open and the Mac plugged in).
-  nohup caffeinate -i "$PY" -u "$SRC/mlp_tune.py" run --data "$DATA" --max-hours "$hours" "$@" >> "$LOG" 2>"$DATA/runs/latest.err" &
+  local args=(--data "$DATA")
+  [ -n "$hours" ] && args+=(--max-hours "$hours")
+  nohup caffeinate -i "$PY" -u "$SRC/mlp_tune.py" run "${args[@]}" "$@" >> "$LOG" 2>"$DATA/runs/latest.err" &
   echo $! > "$PIDF"
-  say "Training started ($hours h limit). Closing the live view (Ctrl+C) doesn't stop it."
+  say "Training started (${hours:-$(setting hours)} h limit). Closing the live view (Ctrl+C) doesn't stop it."
   sleep 1
   watch
 }
@@ -153,11 +186,12 @@ case "$cmd" in
     ;;
   stats) setup; add_dropped; "$PY" "$SRC/mlp_tune.py" stats --data "$DATA" ;;
   setup) setup ;;
+  settings) setup; settings_menu ;;
   hf) setup; hf_connect force ;;
   upload) setup; HF_HOME="$DATA/hf-cache" "$PY" "$SRC/mlp_tune.py" publish --data "$DATA" | tail -1 | "$PY" -c 'import json,sys; r=json.loads(sys.stdin.read()); print("Uploaded to https://huggingface.co/"+r["published"] if r.get("published") else "Upload failed: "+str(r.get("publishError") or r.get("message") or "not connected (bash train.sh hf)"))' ;;
   test) shift; setup; start 1 --smoke "$@" ;;
   [0-9]*) shift; setup; start "$cmd" "$@" ;;
-  start) shift || true; setup; start 3 "$@" ;;
-  -*) setup; start 3 "$@" ;;
-  *) sed -n '2,15p' "$0"; exit 1 ;;
+  start) shift || true; setup; start "" "$@" ;;
+  -*) setup; start "" "$@" ;;
+  *) sed -n '2,16p' "$0"; exit 1 ;;
 esac

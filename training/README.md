@@ -71,10 +71,14 @@ LRCLIB (saved as `.lrc`); `--remove-missing` removes files whose lyrics can't be
 With `hf.json` (`mlp_tune.py hf-login`, token on stdin) every run's scores, and an adopted model, are
 uploaded to `<user>/mlp-whisper-tuned` on Hugging Face in one commit; the app's Settings → Train on my
 songs → "From Hugging Face" downloads the newest adopted model (`training_hf_sync`, every 6 h).
-`dashboard.py <log>` draws its JSON-lines log live in the terminal (needs `rich`; `add` needs `av`).
+`dashboard.py <log>` draws its JSON-lines log live in the terminal (needs `rich`; `psutil` adds memory /
+CPU / battery; `add` needs `av`): progress, speed, learning rate, the check chart, each check / test song's
+error, best versions, the computer's load and the run's settings. Defaults for `run` come from
+`<folder>/settings.json` (`train_settings.py --data <folder>` = menu; flags on the command line win).
 
 ```
-uv pip install --python <env>\Scripts\python.exe rich av
+uv pip install --python <env>\Scripts\python.exe rich av psutil
+<env>\Scripts\python.exe training/train_settings.py --data "<folder>"
 <env>\Scripts\python.exe training/mlp_tune.py add --data "<folder>" --from "<folder>\add" --move --remove-missing
 <env>\Scripts\python.exe training/mlp_tune.py run --data "<folder>" --max-hours 3 > "<folder>\runs\latest.log"
 <env>\Scripts\python.exe training/dashboard.py "<folder>\runs\latest.log"

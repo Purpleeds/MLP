@@ -41,13 +41,15 @@ bash ~/Downloads/MLP-main/training/mac/train.sh
 (or double-click `training/mac/Train MLP.command`; the first time, right-click → Open.)
 
 The first start installs what it needs (about 2 GB, a few minutes) and downloads the Whisper model
-(1.6 GB). Then training runs in the background and the live view opens. Default limit: 3 hours; for
-another limit add the hours, e.g. `bash …/train.sh 5`.
+(1.6 GB). Before each start it shows the settings for 5 seconds (press **S** to change them, Enter to
+start right away). Then training runs in the background and the live view opens. Default limit: 3 hours
+(change it in the settings, or just for one run add the hours, e.g. `bash …/train.sh 5`).
 
 | Command | What it does |
 |---|---|
 | `bash train.sh` | start (or show the run that's going) |
-| `bash train.sh 5` | start with a 5-hour limit |
+| `bash train.sh 5` | start with a 5-hour limit (this run only) |
+| `bash train.sh settings` | change the training settings (see below) |
 | `bash train.sh watch` | reopen the live view |
 | `bash train.sh stop` | stop the run |
 | `bash train.sh stats` | count songs and hours of singing |
@@ -60,20 +62,61 @@ the Mac and pauses training. A MacBook Air has no fan, so it slows down a bit on
 
 ## 3. The live view
 
-- **Now**: step and progress bar, passes through the data, train loss (and its trend), elapsed time, time
-  left (until the planned steps or the time limit, whichever comes first), GPU memory.
+The view grows the Terminal window to 150 × 50 so everything fits; in a smaller window it leaves out the
+bottom row (songs, this computer, settings).
+
+- **Now**: step and progress bar, passes through the data, train loss (and its trend), learning rate
+  (warming up / easing off), speed (seconds per step, clips a minute), clips heard so far, when the next
+  check comes and how long a check takes, elapsed time, time left (until the planned steps or the time
+  limit, whichever comes first).
 - **Check songs**: 2 of the training songs are kept out of training and measured every half pass
   ("checks"). The chart shows their word error (character error for Japanese / Chinese / Korean / Thai)
   for every check: ★ = best so far, yellow dots = the original model, red dashes = the early-stop line.
 - **Early stop**: training stops when a check is more than 30 % above the best check (e.g. best 50 % →
   stops above 65 %). Otherwise it runs until the planned passes or the time limit.
+- **Songs**: each check song's error for the original model, the best version and the last check
+  (green = better than the original), the list of best versions so far (check, step, error, when), and
+  the test songs' error with the original model. At the end it turns into the test-song table: original
+  → tuned and the change for each song.
+- **This computer**: memory in use and swap (swap growing = memory is tight, close other apps), the
+  trainer's own memory and CPU, GPU memory, heat (normal / warm / hot: a MacBook Air has no fan and slows
+  down when hot), battery (a warning when it isn't plugged in) and free disk space.
+- **Settings**: the settings of this run; the ones you changed are marked ●.
 - **Result**: at the end the best version is measured on the test songs (never trained on, never checked)
-  against the original model. It's only used when it's at least 1 % better there and there are at
-  least 3 test songs.
+  against the original model. It's only used when it's at least 1 % better there (setting) and there are
+  at least 3 test songs.
 
 Closing the view (Ctrl+C or closing Terminal) doesn't stop training. Logs: `~/MLP training/runs/latest.log`.
 
-## 4. The tuned model on the PC (automatic)
+## 4. Settings
+
+`bash train.sh settings` opens a menu: type a setting's number to change it, Enter to save. They're
+saved in `~/MLP training/settings.json` (only what differs from the defaults) and used from the next run.
+
+| Setting | Default | What it does |
+|---|---|---|
+| Time limit | 3 h | stops in time to measure and save the result by then |
+| Whisper model | large-v3-turbo | the app's model; small / medium are for quick experiments and never replace it |
+| Learning rate | 5e-5 | size of each correction: higher learns faster but can get worse after a while |
+| Adapter size (LoRA rank) | 16 | how much the model can change; smaller copies your songs less |
+| Clips per step | auto (2) | clips worked on at once; more uses more memory |
+| Clips per update | 8 | clips averaged before each change; more = steadier, fewer updates |
+| Passes through the songs | auto (2–8) | fewer when there's more data |
+| Vary loudness | on | plays clips a bit louder / quieter so any player volume works |
+| Check songs | 2 | training songs set aside for the checks (0 = no checks, no early stop) |
+| Steps between checks | auto (half a pass) | each check takes a minute or two |
+| Early stop | 30 % above best | 0 = never stop early |
+| Use the new model only if better by | 1 % | on the test songs, against the original |
+| Test songs | 20 % | share of newly added songs kept for the final test (songs already sorted stay) |
+| Upload results to Hugging Face | on | off: nothing leaves the Mac (and no token is asked) |
+| Find lyrics on LRCLIB | on | for songs in `add/` without a lyrics file |
+| Remove songs without lyrics | on | off: they stay in `add/` |
+| Number format | auto (fp32) | bf16 / fp16 save memory but are slower or unstable on Apple GPUs |
+
+Options typed after the command still win for that run, e.g. `bash train.sh 5 --stop-above 20`
+(all of them: `~/MLP\ training/env-mac/bin/python training/mlp_tune.py run --help`).
+
+## 5. The tuned model on the PC (automatic)
 
 The first start asks once for a Hugging Face token (free account; huggingface.co/settings/tokens →
 Create new token → type **Write** → copy → paste in Terminal). It creates a public model repo
@@ -99,5 +142,3 @@ from the next song. A model trained on the PC itself later than the Mac's one wi
 - Expect it to be roughly 10× slower than the PC's RTX 5060 Ti: about 15–25 minutes per pass through
   200 clips on an M2 Air.
 
-Extra options go after the command, e.g. `bash train.sh 5 --check-songs 3 --stop-above 20`. All of them:
-`~/MLP\ training/env-mac/bin/python training/mlp_tune.py run --help`.

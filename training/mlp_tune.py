@@ -12,6 +12,8 @@ Same data, split and export as mlp_train.py (which the Windows app runs), plus:
     python mlp_tune.py stats --data DIR
     python mlp_tune.py run   --data DIR [--max-hours 3] [--device auto|cuda|mps|cpu] [--smoke]
 
+`run` takes its defaults from DIR/settings.json (edit with `train_settings.py --data DIR`); flags win.
+
 Progress is printed as JSON lines (one object per line; `dashboard.py` draws them live):
   stage, setup, measure, progress, check, best, early-stop, result, error, log.
 """
@@ -33,6 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mlp_train as base  # noqa: E402  (data, windows, scoring, ggml export)
+import train_settings  # noqa: E402  (settings.json: defaults for `run`)
 from mlp_train import SR, emit, log, song_id, windows  # noqa: E402
 
 AUDIO_EXT = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".aiff", ".aif", ".mp4", ".webm"}
@@ -439,6 +442,29 @@ def check_songs(train_s: list[dict], n: int) -> tuple[list[dict], list[dict]]:
     return [s for s in train_s if song_id(s) not in chk], [s for s in train_s if song_id(s) in chk]
 
 
+def song_name(s: dict) -> str:
+    return s.get("title") or song_id(s)
+
+
+def evaluate_songs(env, ws: list[dict], by_id: dict, audio: dict, langs: dict, batch: int) -> dict:
+    """Like mlp_train.evaluate (pooled error over all clips), plus the error of each song."""
+    per: dict[str, list] = {}
+    by_lang: dict[str, list[dict]] = {}
+    for w in ws:
+        by_lang.setdefault(langs[w["song"]], []).append(w)
+    for lang, group in by_lang.items():
+        for i in range(0, len(group), batch):
+            part = group[i : i + batch]
+            hyps = env.generate([base.clip_audio(audio, by_id[w["song"]], w["from"], w["to"]) for w in part], lang)
+            for w, h in zip(part, hyps):
+                per.setdefault(w["song"], []).append((base.join_text(w["lines"], lang), h, lang))
+    pairs = [p for v in per.values() for p in v]
+    res = base.score(pairs)
+    res["examples"] = [{"ref": r, "hyp": h} for r, h, _ in pairs[:3]]
+    res["songs"] = [{"song": song_name(by_id[k]), "clips": len(v), **{x: y for x, y in base.score(v).items() if x in ("error", "units")}} for k, v in per.items()]
+    return res
+
+
 # ---------------------------------------------------------------- run
 def run(args) -> int:
     t0 = time.time()
@@ -449,6 +475,7 @@ def run(args) -> int:
     work.mkdir(parents=True, exist_ok=True)
     random.seed(0)
 
+    base.HELD_OUT_SHARE = max(0.05, min(0.5, (args.test_share or 20) / 100))  # only for songs not sorted yet
     songs = base.load_songs(data)
     if len(songs) < 2:
         emit("error", message=f"Need at least 2 songs with audio in {data / 'songs'} (have {len(songs)}).")
@@ -468,7 +495,7 @@ def run(args) -> int:
     device = pick_device(args.device)
     dtype = args.dtype or {"cuda": "bf16", "mps": "fp32", "cpu": "fp32"}[device]
     bs = args.batch or {"cuda": 4, "mps": 2, "cpu": 1}[device]
-    accum = max(1, round(8 / bs))
+    accum = max(1, round((args.clips_per_update or 8) / bs))
     emit(
         "setup",
         device=device,
@@ -478,9 +505,24 @@ def run(args) -> int:
         accum=accum,
         maxHours=args.max_hours,
         stopAbovePct=args.stop_above,
-        trainSongs=[s.get("title") or song_id(s) for s in train_s],
-        checkSongs=[s.get("title") or song_id(s) for s in chk_s],
-        testSongs=[s.get("title") or song_id(s) for s in test_s],
+        pid=os.getpid(),
+        dataDir=str(data),
+        settings={
+            "lr": args.lr,
+            "rank": args.rank,
+            "passes": args.max_epochs or "auto",
+            "checkSongs": args.check_songs,
+            "checkEvery": args.check_every or "auto",
+            "minGainPct": args.min_gain,
+            "testSharePct": args.test_share,
+            "varyLoudness": args.vary_loudness,
+            "upload": args.upload,
+        },
+        settingsFile=str(train_settings.path_of(data)) if train_settings.path_of(data).is_file() else None,
+        changed=getattr(args, "changed_settings", []),
+        trainSongs=[song_name(s) for s in train_s],
+        checkSongs=[song_name(s) for s in chk_s],
+        testSongs=[song_name(s) for s in test_s],
         trainClips=len(train_w),
         checkClips=len(chk_w),
         testClips=len(test_w),
@@ -502,8 +544,10 @@ def run(args) -> int:
     langs_p.write_text(json.dumps(langs, ensure_ascii=False, indent=1), encoding="utf-8")
 
     def measure(ws):
-        r = base.evaluate(env, ws, by_id, audio, langs, batch=max(1, bs * 2))
+        t = time.time()
+        r = evaluate_songs(env, ws, by_id, audio, langs, batch=max(1, bs * 2))
         env.free()
+        r["seconds"] = round(time.time() - t, 1)
         return r
 
     emit("stage", stage="base-eval", detail=f"Measuring the original model on {len(test_w)} test clips and {len(chk_w)} check clips…")
@@ -513,7 +557,7 @@ def run(args) -> int:
     orig_chk = measure(chk_w) if chk_w else None
     check_s = (time.time() - te) * (len(chk_w) / max(1, len(chk_w) + len(test_w)))
     if orig_chk:
-        emit("check", check=0, step=0, epoch=0.0, error=orig_chk["error"], metric=orig_chk["metric"], best=orig_chk["error"], bestCheck=0, original=True)
+        emit("check", check=0, step=0, epoch=0.0, error=orig_chk["error"], metric=orig_chk["metric"], best=orig_chk["error"], bestCheck=0, original=True, songs=orig_chk["songs"], seconds=orig_chk["seconds"])
 
     # ---- LoRA
     from peft import LoraConfig, get_peft_model
@@ -543,6 +587,8 @@ def run(args) -> int:
         steps=steps_planned,
         epochs=epochs,
         checkEvery=check_every,
+        warmSteps=warm,
+        adapterM=round(n_train / 1e6, 2),
         budgetS=round(train_budget),
     )
     if train_budget <= 60 and not args.smoke:
@@ -562,6 +608,9 @@ def run(args) -> int:
     losses: list[float] = []
     stopped = "done"
     check_time = 0.0
+    clips_seen, skipped = 0, 0
+    step_times: list[float] = []  # wall time of the last steps, checks left out
+    t_last = time.time()
     done = False
     for ep in range(epochs):
         order = train_w[:]
@@ -571,7 +620,7 @@ def run(args) -> int:
             feats, labels = [], []
             for w in part:
                 a = base.clip_audio(audio, by_id[w["song"]], w["from"], w["to"])
-                gain = 10 ** (random.uniform(-6, 3) / 20)  # loudness differs between players / masters
+                gain = 10 ** (random.uniform(-6, 3) / 20) if args.vary_loudness else 1.0  # loudness differs between players / masters
                 feats.append(env.features(a * gain))
                 labels.append(env.labels(w, langs[w["song"]], w["timestamps"] and random.random() < 0.5))
             width = max(len(l) for l in labels)
@@ -581,10 +630,12 @@ def run(args) -> int:
             loss = env.loss(torch.cat(feats), lab.to(env.dev))
             if not math.isfinite(loss.item()):
                 opt.zero_grad(set_to_none=True)
+                skipped += 1
                 log("skipped a batch: the loss wasn't a number (try --dtype fp32)")
                 continue
             (loss / accum).backward()
             losses.append(loss.item())
+            clips_seen += len(part)
             micro += 1
             if micro % accum and i + bs < len(order):
                 continue
@@ -593,6 +644,9 @@ def run(args) -> int:
             sched.step()
             opt.zero_grad(set_to_none=True)
             step += 1
+            now = time.time()
+            step_times = (step_times + [now - t_last])[-20:]
+            t_last = now
             el = time.time() - tstart
             per_step = (el - check_time) / step
             checks_left = max(0, steps_planned - step) / check_every
@@ -610,6 +664,12 @@ def run(args) -> int:
                 etaS=round(min(eta_plan, eta_budget) + test_s_est),
                 etaBy="time limit" if eta_budget < eta_plan else "planned steps",
                 memGB=env.memory_gb(),
+                secPerStep=round(sum(step_times) / len(step_times), 2),
+                clipsSeen=clips_seen,
+                clipsTotal=len(train_w),
+                skipped=skipped,
+                nextCheck=(check_every - step % check_every) % check_every or check_every if chk_w else None,
+                checkS=round(check_time / check_n, 1) if check_n else None,
             )
             last = step >= steps_planned
             if chk_w and (step % check_every == 0 or last):
@@ -618,6 +678,7 @@ def run(args) -> int:
                 r = measure(chk_w)
                 env.model.train()
                 check_time += time.time() - tc
+                t_last = time.time()
                 check_n += 1
                 err = r["error"]
                 improved = err is not None and (best_err is None or err < best_err)
@@ -625,10 +686,10 @@ def run(args) -> int:
                     best_err, best_check = err, check_n
                     best_state = snapshot()
                     torch.save(best_state, best_path)
-                limit = best_err * (1 + args.stop_above / 100) if best_err is not None else None
-                emit("check", check=check_n, step=step, epoch=round(ep + min(1.0, (i + bs) / len(order)), 3), error=err, metric=r["metric"], best=best_err, bestCheck=best_check, stopAbove=limit, improved=improved)
+                limit = best_err * (1 + args.stop_above / 100) if best_err is not None and args.stop_above > 0 else None
+                emit("check", check=check_n, step=step, epoch=round(ep + min(1.0, (i + bs) / len(order)), 3), error=err, metric=r["metric"], best=best_err, bestCheck=best_check, stopAbove=limit, improved=improved, songs=r["songs"], seconds=r["seconds"], elapsedS=round(time.time() - t0))
                 if improved:
-                    emit("best", check=check_n, step=step, error=err)
+                    emit("best", check=check_n, step=step, error=err, elapsedS=round(time.time() - t0))
                 if err is not None and limit is not None and err > limit:
                     stopped = "early stop"
                     emit("early-stop", check=check_n, error=err, best=best_err, limit=limit, detail=f"check error {err:.1%} is more than {args.stop_above:g} % above the best ({best_err:.1%})")
@@ -654,7 +715,7 @@ def run(args) -> int:
     tuned = measure(test_w)
     emit("measure", which="tuned", set="test", **{k: v for k, v in tuned.items() if k != "examples"})
 
-    better = orig["error"] is not None and tuned["error"] is not None and tuned["error"] < orig["error"] * 0.99
+    better = orig["error"] is not None and tuned["error"] is not None and tuned["error"] < orig["error"] * (1 - args.min_gain / 100)
     trustworthy = len(test_s) >= base.MIN_HELD_SONGS and (orig["units"] or 0) >= base.MIN_HELD_UNITS
     same_base = args.model == base.BASE_MODEL  # the app compares against this model; others are experiments
     adopt = better and trustworthy and same_base and not args.smoke
@@ -681,6 +742,9 @@ def run(args) -> int:
         "better": better,
         "enoughToJudge": trustworthy,
         "adopted": False,
+        "minGainPct": args.min_gain,
+        "clipsSeen": clips_seen,
+        "testBySong": [{"song": a["song"], "baseError": a.get("error"), "tunedError": b.get("error"), "units": a.get("units")} for a in orig["songs"] for b in tuned["songs"] if b["song"] == a["song"]],
         "examples": {"original": orig["examples"], "tuned": tuned["examples"]},
     }
     if not same_base:
@@ -707,8 +771,10 @@ def run(args) -> int:
             result["exportError"] = str(e)
     if not args.keep_work:
         shutil.rmtree(work / "merged", ignore_errors=True)
-    if not args.smoke:
+    if not args.smoke and args.upload:
         result.update(publish(data, stamp, result))
+    elif not args.upload:
+        result["uploadOff"] = True
     (work / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     (data / "last-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     emit("result", **result)
@@ -787,7 +853,7 @@ def publish(data: Path, stamp: str, result: dict) -> dict:
         return {}
     from huggingface_hub import CommitOperationAdd, HfApi
 
-    summary = {k: v for k, v in result.items() if k not in ("examples", "exported", "model")}  # no lyrics text, no local paths
+    summary = {k: v for k, v in result.items() if k not in ("examples", "exported", "model", "testBySong")}  # no lyrics text, song titles or local paths
     ops = [CommitOperationAdd(f"runs/{stamp}.json", json.dumps(summary, ensure_ascii=False, indent=1).encode("utf-8"))]
     cur_p = data / "models" / "current.json"
     if result.get("adopted") and cur_p.is_file():
@@ -861,7 +927,7 @@ def main() -> int:
     hl.add_argument("--private", action="store_true", help="make the repo private (default: public, so the app needs no token)")
     pb = sub.add_parser("publish", help="upload the last run (and its model when adopted) to Hugging Face again")
     pb.add_argument("--data", required=True)
-    r = sub.add_parser("run")
+    r = sub.add_parser("run", help="train (defaults come from <data>/settings.json, see train_settings.py; flags win)")
     r.add_argument("--data", required=True)
     r.add_argument("--max-hours", type=float, default=3.0)
     r.add_argument("--model", default=base.BASE_MODEL, help="Hugging Face Whisper model (only the default can be adopted)")
@@ -873,11 +939,21 @@ def main() -> int:
     r.add_argument("--max-epochs", type=int, help="passes through the training clips (default from the amount of data)")
     r.add_argument("--check-songs", type=int, default=2, help="training songs set aside for the checks")
     r.add_argument("--check-every", type=int, help="steps between checks (default: twice per pass)")
-    r.add_argument("--stop-above", type=float, default=30.0, help="stop when a check is this many %% above the best check")
+    r.add_argument("--stop-above", type=float, default=30.0, help="stop when a check is this many %% above the best check (0 = never)")
+    r.add_argument("--clips-per-update", type=int, default=8, help="clips averaged per update (batch × accumulation)")
+    r.add_argument("--min-gain", type=float, default=1.0, help="adopt only when this many %% better than the original on the test songs")
+    r.add_argument("--test-share", type=int, default=20, help="%% of new songs kept as test songs (songs already sorted stay)")
+    r.add_argument("--vary-loudness", action=argparse.BooleanOptionalAction, default=True, help="random gain −6…+3 dB per clip")
+    r.add_argument("--upload", action=argparse.BooleanOptionalAction, default=True, help="send the result to Hugging Face (when connected)")
     r.add_argument("--smoke", action="store_true", help="a few steps on a few clips, to check the pipeline (never adopted)")
     r.add_argument("--export", action="store_true", help="convert to ggml even when the model isn't adopted")
     r.add_argument("--keep-work", action="store_true")
     r.add_argument("--quantize", help="path to whisper-quantize (else found on PATH; without it the model stays f16)")
+    pre, _ = ap.parse_known_args()
+    if pre.cmd == "run":  # settings.json gives the defaults; flags on the command line still win
+        vals = train_settings.load(Path(pre.data).expanduser())
+        r.set_defaults(**train_settings.run_defaults(vals))
+        r.set_defaults(changed_settings=[k for k, v in vals.items() if v != train_settings.BY_KEY[k].default])
     a = ap.parse_args()
     if a.cmd == "add":
         res = add_songs(Path(a.data).expanduser(), Path(a.src).expanduser(), a.move, not a.no_lookup, a.remove_missing)
