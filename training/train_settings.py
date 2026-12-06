@@ -144,7 +144,8 @@ def summary(vals: dict) -> str:
 
 
 # ---------------------------------------------------------------- menu
-def menu(data: Path) -> int:
+def menu(data: Path, then_start: bool = False) -> int:
+    """0 = closed with Enter (saved if changed), 3 = q (closed without saving)."""
     from rich.console import Console
     from rich.table import Table
 
@@ -169,12 +170,14 @@ def menu(data: Path) -> int:
             mark = "[yellow]●[/] " if v != o.default else "  "
             tbl.add_row(str(i), mark + o.label, f"[bold]{show(o, v)}[/]" if v != o.default else show(o, v), "" if v == o.default else f"default {short(o, o.default)}")
         con.print(tbl)
-        con.print("\n[bold]Number[/] = change it · [bold]Enter[/] = save and close · [bold]d[/] = all back to defaults · [bold]q[/] = close without saving")
+        enter = "save and start training" if then_start else "save and close"
+        quit_ = "quit without training" if then_start else "close without saving"
+        con.print(f"\n[bold]Number[/] = change it · [bold]Enter[/] = {enter} · [bold]d[/] = all back to defaults · [bold]q[/] = {quit_}")
         try:
             ans = input("> ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print()
-            return 1
+            return 3
         if ans == "":
             if vals != start:
                 p = save(data, vals)
@@ -184,7 +187,7 @@ def menu(data: Path) -> int:
             return 0
         if ans in ("q", "quit", "exit"):
             con.print("Closed without saving." if vals != start else "Nothing changed.")
-            return 0
+            return 3
         if ans in ("d", "defaults", "reset"):
             vals = {o.key: o.default for o in OPTS}
             continue
@@ -228,10 +231,11 @@ def main() -> int:
     ap.add_argument("--data", required=True)
     ap.add_argument("cmd", nargs="?", default="menu", choices=["menu", "summary", "get", "json"])
     ap.add_argument("key", nargs="?")
+    ap.add_argument("--then-start", action="store_true", help="menu wording for: Enter starts training")
     a = ap.parse_args()
     data = Path(a.data).expanduser()
     if a.cmd == "menu":
-        return menu(data)
+        return menu(data, a.then_start)
     vals = load(data)
     if a.cmd == "summary":
         print(summary(vals))

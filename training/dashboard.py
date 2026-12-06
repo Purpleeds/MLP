@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Live view of a training run: reads the trainer's JSON-lines log and redraws as it grows.
 
-    python dashboard.py LOG            # follow a log (Ctrl+C closes the view; training keeps going)
+    python dashboard.py LOG            # follow a log
     python dashboard.py LOG --once     # draw once and exit (e.g. for a finished run)
+
+Keys: S (twice) = stop training early: the trainer tests the best version so far on the test songs, saves
+it when it's better and uploads the result, as at the planned end. Ctrl+C (twice) and closing the window
+do the same. Q closes only the view; training keeps going (reopen it with the same command).
 
 Works with logs of mlp_tune.py (checks, best, early stop) and of mlp_train.py (the app's trainer).
 With a big enough window (about 135 × 40) it also shows each song's error, the computer's load (memory,
@@ -12,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import time
@@ -46,6 +51,9 @@ class State:
         self.removed: list[dict] = []
         self.started = time.time()
         self.last_event = 0.0
+        self.stop_sent = False
+        self.prompt = ""
+        self.prompt_until = 0.0
 
     def feed(self, line: str) -> None:
         line = line.strip()
@@ -81,6 +89,8 @@ class State:
             self.measures[e.get("which", "?")] = e
         elif ev == "early-stop":
             self.early = e
+        elif ev == "stopping":
+            self.stage, self.detail = "stopping", e.get("detail", "Stopping early…")
         elif ev == "result":
             self.result = e
             self.stage, self.detail = "done", "Finished."
@@ -180,12 +190,16 @@ def header(s: State, hint: bool = False) -> Panel:
         dev = {"mps": "Apple GPU (MPS)", "cuda": "NVIDIA GPU (CUDA)", "cpu": "CPU"}.get(st.get("device"), st.get("device"))
         bits.append(f"{dev} · {st.get('dtype')} · {str(st.get('model', '')).split('/')[-1]}")
         bits.append(f"{len(st.get('trainSongs', []))} training songs · {len(st.get('checkSongs', []))} check · {len(st.get('testSongs', []))} test")
-    stage_style = {"failed": "bold red", "done": "bold green"}.get(s.stage, "bold cyan")
+    stage_style = {"failed": "bold red", "done": "bold green", "stopping": "bold yellow"}.get(s.stage, "bold cyan")
     t = Text(no_wrap=True, overflow="ellipsis")
     t.append("MLP · Train on my songs   ", style="bold")
     t.append(s.stage.upper(), style=stage_style)
     t.append(f"   {s.detail}", style="")
     t2 = Text("   ".join(bits), style="dim", no_wrap=True, overflow="ellipsis")
+    if s.prompt and time.time() < s.prompt_until:
+        t2 = Text(s.prompt, style="bold yellow", no_wrap=True, overflow="ellipsis")
+    elif s.stop_sent and s.stage not in ("done", "failed", "stopping"):
+        t2 = Text("Stop asked: training stops after this step, then it tests the best version and uploads it.", style="bold yellow", no_wrap=True, overflow="ellipsis")
     if hint:
         t2.append("   · a bigger window shows more", style="dim italic")
     return Panel(Group(t, t2), padding=(0, 1))
@@ -245,7 +259,7 @@ def now_panel(s: State, compact: bool = False) -> Panel:
         tbl.add_row("Time limit", f"{st.get('maxHours')} h · {st.get('batch')} clips × {st.get('accum')} per step")
     elif st:
         tbl.add_row("Learning from", f"{len(st.get('trainSongs', []))} songs, {st.get('trainClips')} clips")
-    tbl.add_row("", Text("Ctrl+C closes this view; training keeps going.", style="dim"))
+    tbl.add_row("", Text("S: stop early + upload · Q: close view only", style="dim"))
     return Panel(tbl, title="Now", title_align="left", padding=(0, 1))
 
 
@@ -312,7 +326,10 @@ def bottom_panel(s: State) -> Panel:
         if r.get("exportError"):
             t.append(f"\nExport failed: {r['exportError']}", style="red")
         if r.get("published"):
-            t.append(f"\nSent to https://huggingface.co/{r['published']}" + (" (model + scores): the PC app downloads it by itself." if r.get("publishedModel") else " (scores)."), style="green")
+            if r.get("publishedModel"):
+                t.append(f"\nUploaded the model + scores to https://huggingface.co/{r['published']}: MLP downloads it from there.", style="green")
+            else:
+                t.append(f"\nUploaded this run's scores to https://huggingface.co/{r['published']}. The model itself wasn't uploaded: it isn't better than the one in use.", style="yellow")
         elif r.get("uploadOff"):
             t.append("\nUpload to Hugging Face is off in the settings; everything stayed on this computer.", style="dim")
         elif r.get("publishError"):
@@ -665,7 +682,81 @@ def render(s: State, console: Console) -> Layout:
     return lay
 
 
-def follow(path: Path, s: State, once: bool) -> None:
+class Keys:
+    """Single key presses without Enter (macOS / Linux: cbreak mode; Windows: msvcrt)."""
+
+    def __init__(self) -> None:
+        self.saved = None
+
+    def __enter__(self):
+        if os.name != "nt" and sys.stdin.isatty():
+            import termios
+            import tty
+
+            self.saved = termios.tcgetattr(sys.stdin.fileno())
+            tty.setcbreak(sys.stdin.fileno())  # Ctrl+C still sends SIGINT
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.saved is not None:
+            import termios
+
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.saved)
+
+    def read(self, timeout: float) -> str | None:
+        if os.name == "nt":
+            import msvcrt
+
+            end = time.time() + timeout
+            while time.time() < end:
+                if msvcrt.kbhit():
+                    return msvcrt.getwch()
+                time.sleep(0.05)
+            return None
+        if not sys.stdin.isatty():
+            time.sleep(timeout)
+            return None
+        import select
+
+        r, _, _ = select.select([sys.stdin], [], [], timeout)
+        return sys.stdin.read(1) if r else None
+
+
+def trainer_running(s: State) -> bool:
+    if s.stage in ("done", "failed") or not s.setup:
+        return False
+    pid = s.setup.get("pid")
+    try:
+        import psutil
+
+        return bool(pid) and psutil.pid_exists(pid)
+    except ImportError:
+        return True
+
+
+def request_stop(s: State, stop: Path) -> bool:
+    """Ask the trainer to stop early (it then tests + uploads). False when nothing is running."""
+    if not trainer_running(s):
+        return False
+    try:
+        stop.parent.mkdir(parents=True, exist_ok=True)
+        stop.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+    except OSError:
+        return False
+    s.stop_sent = True
+    return True
+
+
+def ask_twice(s: State, what: str) -> bool:
+    """First press: a prompt for 5 s; second press within that time: True."""
+    if s.prompt and time.time() < s.prompt_until:
+        s.prompt, s.prompt_until = "", 0.0
+        return True
+    s.prompt, s.prompt_until = f"Press {what} again within 5 s to stop training early (it then tests the best version and uploads it). Q closes only this view.", time.time() + 5
+    return False
+
+
+def follow(path: Path, s: State, once: bool, stop: Path | None = None) -> None:
     console = Console()
     if once:
         if path.is_file():
@@ -673,37 +764,64 @@ def follow(path: Path, s: State, once: bool) -> None:
                 s.feed(line)
         console.print(render(s, console), height=console.size.height)
         return
+    stop = stop or path.parent / "stop"
+    import signal
+
+    def hangup(signum, frame):  # noqa: ARG001  the window was closed: stop + upload, then go
+        request_stop(s, stop)
+        os._exit(0)
+
+    for name in ("SIGHUP", "SIGBREAK"):  # macOS / Linux terminal closed; Windows console closed
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), hangup)
     pos = 0
     buf = ""
-    with Live(render(s, console), console=console, screen=True, refresh_per_second=2) as live:
+    with Keys() as keys, Live(render(s, console), console=console, screen=True, refresh_per_second=2) as live:
         while True:
-            if path.is_file():
-                size = path.stat().st_size
-                if size < pos:  # a new run replaced the log
-                    pos, buf = 0, ""
-                    s.__init__()
-                if size > pos:
-                    with path.open("rb") as f:
-                        f.seek(pos)
-                        chunk = f.read()
-                    pos += len(chunk)
-                    buf += chunk.decode("utf-8", errors="replace")
-                    *lines, buf = buf.split("\n")
-                    for line in lines:
-                        s.feed(line)
-            live.update(render(s, console))
-            time.sleep(1)
+            try:
+                if path.is_file():
+                    size = path.stat().st_size
+                    if size < pos:  # a new run replaced the log
+                        pos, buf = 0, ""
+                        s.__init__()
+                    if size > pos:
+                        with path.open("rb") as f:
+                            f.seek(pos)
+                            chunk = f.read()
+                        pos += len(chunk)
+                        buf += chunk.decode("utf-8", errors="replace")
+                        *lines, buf = buf.split("\n")
+                        for line in lines:
+                            s.feed(line)
+                live.update(render(s, console))
+                key = keys.read(1.0)
+                if key in ("q", "Q"):
+                    return
+                if key in ("s", "S") and trainer_running(s) and not s.stop_sent and ask_twice(s, "S"):
+                    request_stop(s, stop)
+            except KeyboardInterrupt:
+                if not trainer_running(s) or s.stop_sent:
+                    return
+                if ask_twice(s, "Ctrl+C"):
+                    request_stop(s, stop)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("log", help="the trainer's log (JSON lines)")
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--stop-file", help="where to ask the trainer to stop (default: 'stop' next to the log)")
     a = ap.parse_args()
+    s = State()
     try:
-        follow(Path(a.log).expanduser(), State(), a.once)
+        follow(Path(a.log).expanduser(), s, a.once, Path(a.stop_file).expanduser() if a.stop_file else None)
     except KeyboardInterrupt:
-        print("Closed the view. Training keeps running; reopen it with the same command.")
+        pass
+    if not a.once:
+        if s.stop_sent:
+            print("Stopping early: the trainer finishes the current step, tests the best version and uploads it (this can take a while).")
+        elif trainer_running(s):
+            print("Closed the view. Training keeps running; reopen it with the same command.")
     return 0
 
 

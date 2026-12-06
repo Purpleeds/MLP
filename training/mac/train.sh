@@ -4,8 +4,10 @@
 #   bash train.sh            set up (first time), start training in the background, show the live view
 #   bash train.sh 5          same, with a 5-hour limit this time (default: the settings, 3 h)
 #   bash train.sh settings   change the training settings (time limit, learning rate, early stop, upload…)
+#   bash train.sh menu       the settings page first, then start (what "Train MLP.command" does)
 #   bash train.sh watch      reopen the live view of the current / last run
-#   bash train.sh stop       stop the run (the best version so far is kept in runs/<date>/best-adapter.pt)
+#   bash train.sh stop       stop early: it tests the best version so far, saves it if better, uploads
+#   bash train.sh stop --now stop at once (nothing is tested or uploaded)
 #   bash train.sh stats      how many songs / hours of singing there are
 #   bash train.sh test       a 5-minute smoke test of the whole pipeline (never adopted)
 #   bash train.sh hf         (re)connect your Hugging Face account (asked once on the first start)
@@ -64,9 +66,10 @@ watch() {
     printf '\033[8;56;160t'
     sleep 0.3
   fi
-  "$PY" "$SRC/dashboard.py" "$LOG" || true
-  if running; then
-    echo "Training is still running in the background. Live view again: bash \"$HERE/train.sh\" watch"
+  # S (twice) / Ctrl+C (twice) / closing this window: stop early, test, upload. Q: close only the view.
+  "$PY" "$SRC/dashboard.py" "$LOG" --stop-file "$DATA/runs/stop" || true
+  if running && [ ! -f "$DATA/runs/stop" ]; then
+    echo "Live view again: bash \"$HERE/train.sh\" watch"
   fi
 }
 
@@ -106,7 +109,7 @@ hf_connect() {
 
 setting() { "$PY" "$SRC/train_settings.py" --data "$DATA" get "$1"; }
 
-settings_menu() { "$PY" "$SRC/train_settings.py" --data "$DATA"; }
+settings_menu() { "$PY" "$SRC/train_settings.py" --data "$DATA" || true; }
 
 # Shows the settings for this run; S opens the menu (Enter or 5 s: start).
 confirm_settings() {
@@ -116,6 +119,7 @@ confirm_settings() {
   [ -n "$hours" ] && line="$hours h limit (this time) · ${line#* h limit · }"
   say "Settings: $line"
   [ -t 0 ] || return 0
+  [ -n "${MLP_NO_CONFIRM:-}" ] && return 0
   local k=""
   read -r -s -n 1 -t 5 -p "Starting in 5 s. Press S to change the settings, Enter to start now. " k || true
   echo
@@ -167,7 +171,7 @@ start() {
   [ -n "$hours" ] && args+=(--max-hours "$hours")
   nohup caffeinate -i "$PY" -u "$SRC/mlp_tune.py" run "${args[@]}" "$@" >> "$LOG" 2>"$DATA/runs/latest.err" &
   echo $! > "$PIDF"
-  say "Training started (${hours:-$(setting hours)} h limit). Closing the live view (Ctrl+C) doesn't stop it."
+  say "Training started (${hours:-$(setting hours)} h limit). Live view: S = stop early + upload, Q = close only the view."
   sleep 1
   watch
 }
@@ -176,12 +180,30 @@ cmd="${1:-start}"
 case "$cmd" in
   watch) watch ;;
   stop)
-    if running; then
-      pkill -TERM -P "$(cat "$PIDF")" 2>/dev/null || true
-      kill "$(cat "$PIDF")" 2>/dev/null || true
-      say "Stopped. The best version so far is in $DATA/runs/<date>/best-adapter.pt (not adopted)."
-    else
+    if ! running; then
       echo "Nothing is running."
+    elif [ "${2:-}" = "--now" ]; then
+      pkill -KILL -P "$(cat "$PIDF")" 2>/dev/null || true
+      kill "$(cat "$PIDF")" 2>/dev/null || true
+      say "Stopped at once. The best version so far is in $DATA/runs/<date>/best-adapter.pt (not tested, not uploaded)."
+    else
+      date > "$DATA/runs/stop"
+      say "Stopping early: after the current step it tests the best version, saves it if it's better and uploads the result."
+      echo "Follow it: bash \"$HERE/train.sh\" watch"
+    fi
+    ;;
+  menu)
+    shift
+    setup
+    if running; then
+      say "A run is already going; showing it."
+      watch
+    else
+      if "$PY" "$SRC/train_settings.py" --data "$DATA" --then-start; then
+        MLP_NO_CONFIRM=1 start "" "$@"
+      else
+        echo "Not started. Double-click Train MLP.command again when you want to train."
+      fi
     fi
     ;;
   stats) setup; add_dropped; "$PY" "$SRC/mlp_tune.py" stats --data "$DATA" ;;
@@ -193,5 +215,5 @@ case "$cmd" in
   [0-9]*) shift; setup; start "$cmd" "$@" ;;
   start) shift || true; setup; start "" "$@" ;;
   -*) setup; start "" "$@" ;;
-  *) sed -n '2,16p' "$0"; exit 1 ;;
+  *) sed -n '2,19p' "$0"; exit 1 ;;
 esac

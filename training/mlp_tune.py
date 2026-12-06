@@ -472,6 +472,27 @@ def evaluate_songs(env, ws: list[dict], by_id: dict, audio: dict, langs: dict, b
     return res
 
 
+# ---------------------------------------------------------------- stopping early (and still testing + uploading)
+# The live view (S key, Ctrl+C twice, or closing its window) and `train.sh stop` write <data>/runs/stop;
+# SIGTERM does the same. The trainer finishes the current step, then measures the best version on the
+# test songs, exports it when it's adopted and uploads the result, exactly like at the planned end.
+STOP = {"asked": False}
+
+
+def stop_file(data: Path) -> Path:
+    return data / "runs" / "stop"
+
+
+def stop_asked(data: Path) -> bool:
+    if not STOP["asked"] and stop_file(data).exists():
+        STOP["asked"] = True
+    return STOP["asked"]
+
+
+def _on_term(signum, frame) -> None:  # noqa: ARG001
+    STOP["asked"] = True
+
+
 # ---------------------------------------------------------------- run
 def run(args) -> int:
     t0 = time.time()
@@ -481,6 +502,12 @@ def run(args) -> int:
     work = data / "runs" / stamp
     work.mkdir(parents=True, exist_ok=True)
     random.seed(0)
+    stop_file(data).unlink(missing_ok=True)  # an old request doesn't stop this run
+    STOP["asked"] = False
+    import signal
+
+    with contextlib.suppress(ValueError, OSError):  # not in the main thread (tests)
+        signal.signal(signal.SIGTERM, _on_term)
 
     base.HELD_OUT_SHARE = max(0.05, min(0.5, (args.test_share or 20) / 100))  # only for songs not sorted yet
     songs = base.load_songs(data)
@@ -624,6 +651,9 @@ def run(args) -> int:
     step_times: list[float] = []  # wall time of the last steps, checks left out
     t_last = time.time()
     done = False
+    if stop_asked(data):
+        emit("error", message="Stopped before training began, so there's nothing to test or upload.")
+        return 1
     for ep in range(epochs):
         order = train_w[:]
         random.shuffle(order)
@@ -722,6 +752,10 @@ def run(args) -> int:
             elif time.time() - tstart > train_budget:
                 stopped = "time limit"
                 done = True
+            elif not done and stop_asked(data):
+                stopped = "stopped by you"
+                emit("stopping", step=step, detail="Stopping early as you asked: testing the best version on the test songs, then saving and uploading it.")
+                done = True
             if done:
                 break
         if done:
@@ -734,6 +768,7 @@ def run(args) -> int:
         else:
             log("No check beat the original model; measuring the last version anyway.")
     env.model.eval()
+    stop_file(data).unlink(missing_ok=True)  # from here on it finishes anyway
     emit("stage", stage="eval", detail="Measuring the tuned model on the test songs…")
     tuned = measure(test_w)
     emit("measure", which="tuned", set="test", **{k: v for k, v in tuned.items() if k != "examples"})

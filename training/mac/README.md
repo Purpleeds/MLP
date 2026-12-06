@@ -31,14 +31,17 @@ in general, and it won't beat the original.
 
 ## 2. Start
 
-Download the repository (green "Code" button → Download ZIP on GitHub, then open the zip), open
-**Terminal** and run:
+Download the repository (green "Code" button → Download ZIP on GitHub, then open the zip) and
+**double-click `training/mac/Train MLP.command`**. Terminal opens with the settings page: change what you
+like (type a number), then press **Enter** to save and start training (**q** quits without training).
+The first time macOS refuses to open a file from the internet: **right-click → Open → Open** (only once).
+If a run is already going, it shows that run instead.
+
+Or from Terminal:
 
 ```bash
 bash ~/Downloads/MLP-main/training/mac/train.sh
 ```
-
-(or double-click `training/mac/Train MLP.command`; the first time, right-click → Open.)
 
 The first start installs what it needs (about 2 GB, a few minutes) and downloads the Whisper model
 (1.6 GB). Before each start it shows the settings for 5 seconds (press **S** to change them, Enter to
@@ -51,7 +54,9 @@ start right away). Then training runs in the background and the live view opens.
 | `bash train.sh 5` | start with a 5-hour limit (this run only) |
 | `bash train.sh settings` | change the training settings (see below) |
 | `bash train.sh watch` | reopen the live view |
-| `bash train.sh stop` | stop the run |
+| `bash train.sh menu` | the settings page, then start (what `Train MLP.command` does) |
+| `bash train.sh stop` | stop early: test the best version so far, save it if better, upload |
+| `bash train.sh stop --now` | stop at once (nothing tested or uploaded) |
 | `bash train.sh stats` | count songs and hours of singing |
 | `bash train.sh test` | 5-minute smoke test of the whole pipeline (never used) |
 | `bash train.sh hf` | connect Hugging Face (asked once on the first start) |
@@ -91,7 +96,13 @@ bottom row (songs, this computer, settings).
   against the original model. It's only used when it's at least 1 % better there (setting) and there are
   at least 3 test songs.
 
-Closing the view (Ctrl+C or closing Terminal) doesn't stop training. Logs: `~/MLP training/runs/latest.log`.
+**Stopping early.** Press **S** twice (or Ctrl+C twice), or just close the Terminal window: training stops
+after the current step, then it does what it does at the planned end: tests the best version so far on
+the test songs, saves it when it's at least 1 % better than the model in use, and uploads the result to
+Hugging Face (the model only when it's better; otherwise just the scores). This keeps running in the
+background after the window is closed (a few minutes); `bash train.sh watch` shows it. The Result panel
+says exactly what was uploaded. **Q** closes only the view and training keeps going.
+Logs: `~/MLP training/runs/latest.log`.
 
 ## 4. Settings
 
