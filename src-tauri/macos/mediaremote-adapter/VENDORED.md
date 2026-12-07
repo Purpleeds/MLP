@@ -1,7 +1,7 @@
 # mediaremote-adapter (vendored)
 
 Source: https://github.com/ungive/mediaremote-adapter, tag v0.9.1 (commit ca788dc), BSD-3-Clause (see LICENSE).
-Only the adapter sources are kept (no test client, CMake or tooling).
+Only the adapter sources are kept, plus the test client's header they include (no test client, CMake or tooling).
 
 Why: since macOS 15.4 only Apple-signed processes may read the system "Now Playing" info (MediaRemote).
 `/usr/bin/perl` is one of them, so MLP runs `bin/mediaremote-adapter.pl` with perl, which loads this
