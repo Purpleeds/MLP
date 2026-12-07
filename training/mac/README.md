@@ -61,6 +61,7 @@ start right away). Then training runs in the background and the live view opens.
 | `bash train.sh test` | 5-minute smoke test of the whole pipeline (never used) |
 | `bash train.sh hf` | connect Hugging Face (asked once on the first start) |
 | `bash train.sh upload` | send the last run to Hugging Face again |
+| `bash train.sh kaggle` | send the songs to a private Hugging Face dataset for the free Kaggle GPU notebook ([../kaggle](../kaggle/README.md)) |
 
 Keep the Mac **plugged in with the lid open**: the script stops idle sleep, but closing the lid sleeps
 the Mac and pauses training. A MacBook Air has no fan, so it slows down a bit once it's warm.

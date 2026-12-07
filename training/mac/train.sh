@@ -12,6 +12,7 @@
 #   bash train.sh test       a 5-minute smoke test of the whole pipeline (never adopted)
 #   bash train.sh hf         (re)connect your Hugging Face account (asked once on the first start)
 #   bash train.sh upload     send the last run (and its model, if adopted) to Hugging Face again
+#   bash train.sh kaggle     send the songs to your private Hugging Face dataset for the Kaggle notebook (training/kaggle)
 #
 # Songs: ~/MLP training/songs (copied from the PC's training folder), or audio files dropped into
 # ~/MLP training/add (lyrics: a same-named .lrc / .srt / .vtt, else synced lyrics are looked up on LRCLIB). Set MLP_TRAINING_DIR to use another folder.
@@ -211,9 +212,24 @@ case "$cmd" in
   settings) setup; settings_menu ;;
   hf) setup; hf_connect force ;;
   upload) setup; HF_HOME="$DATA/hf-cache" "$PY" "$SRC/mlp_tune.py" publish --data "$DATA" | tail -1 | "$PY" -c 'import json,sys; r=json.loads(sys.stdin.read()); print("Uploaded to https://huggingface.co/"+r["published"] if r.get("published") else "Upload failed: "+str(r.get("publishError") or r.get("message") or "not connected (bash train.sh hf)"))' ;;
+  kaggle)
+    setup
+    hf_connect
+    add_dropped
+    say "Sending the songs to your private Hugging Face dataset (only new songs are uploaded)…"
+    HF_HOME="$DATA/hf-cache" "$PY" "$SRC/mlp_tune.py" push-data --data "$DATA" | "$PY" -c '
+import json, sys
+for l in sys.stdin:
+    try: e = json.loads(l)
+    except ValueError: continue
+    if e.get("event") == "pushed": print("Done:", e["songs"], "songs in", e["url"], "(private). Now run the Kaggle notebook.")
+    elif e.get("event") in ("stage", "log"): print(e.get("detail") or e.get("message") or "")
+    elif e.get("event") == "error": print("Failed:", e.get("message")); sys.exit(1)
+'
+    ;;
   test) shift; setup; start 1 --smoke "$@" ;;
   [0-9]*) shift; setup; start "$cmd" "$@" ;;
   start) shift || true; setup; start "" "$@" ;;
   -*) setup; start "" "$@" ;;
-  *) sed -n '2,19p' "$0"; exit 1 ;;
+  *) sed -n '2,20p' "$0"; exit 1 ;;
 esac

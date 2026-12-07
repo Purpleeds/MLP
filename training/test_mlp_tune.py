@@ -4,7 +4,10 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mlp_tune import parse_lrc, parse_subtitles, strip_ids  # noqa: E402
+import json  # noqa: E402
+import tempfile  # noqa: E402
+
+from mlp_tune import merge_shared, parse_lrc, parse_subtitles, strip_ids  # noqa: E402
 
 
 class Names(unittest.TestCase):
@@ -32,6 +35,21 @@ class Lyrics(unittest.TestCase):
     def test_srt(self):
         srt = "1\n00:00:03,200 --> 00:00:06,950\n<i>♪ Hello there ♪</i>\n\n2\n00:00:07,000 --> 00:00:10,500\nsecond\nline\n"
         self.assertEqual([(l["start"], l["end"], l["text"]) for l in parse_subtitles(srt, 60_000)], [(3200, 6950, "Hello there"), (7000, 10500, "second line")])
+
+
+
+class SharedSplit(unittest.TestCase):
+    def test_a_song_never_changes_sides(self):
+        with tempfile.TemporaryDirectory() as t:
+            here, there = Path(t, "here"), Path(t, "there")
+            here.mkdir(), there.mkdir()
+            (here / "split.json").write_text(json.dumps({"heldOut": ["a"], "train": ["b"]}))
+            (there / "split.json").write_text(json.dumps({"heldOut": ["b", "c"], "train": ["a", "d"]}))
+            (here / "langs.json").write_text(json.dumps({"a": "ja"}))
+            (there / "langs.json").write_text(json.dumps({"a": "en", "d": "ko"}))
+            merge_shared(here, there)
+            self.assertEqual(json.loads((here / "split.json").read_text()), {"heldOut": ["a", "c"], "train": ["b", "d"]})
+            self.assertEqual(json.loads((here / "langs.json").read_text()), {"a": "ja", "d": "ko"})
 
 
 if __name__ == "__main__":

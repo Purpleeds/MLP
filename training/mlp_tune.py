@@ -345,6 +345,37 @@ def add_songs(data: Path, src: Path, move_done: bool = False, lookup: bool = Tru
 
 
 # ---------------------------------------------------------------- model on any device
+def bf16_native(torch) -> bool:
+    """True when the GPU computes bf16 in hardware (compute capability 8.0+). T4 / P100 / V100 only emulate it, slowly."""
+    try:
+        return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+    except Exception:
+        return False
+
+
+def default_dtype(device: str) -> str:
+    import torch
+
+    if device == "cuda":
+        return "bf16" if bf16_native(torch) else "fp32"  # fp32 weights + fp16 autocast + loss scaling
+    return "fp32"
+
+
+def amp_name(device: str) -> str | None:
+    import torch
+
+    return ("bf16" if bf16_native(torch) else "fp16") if device == "cuda" else None
+
+
+def gpu_name(device: str) -> str | None:
+    import torch
+
+    try:
+        return torch.cuda.get_device_name(0) if device == "cuda" else None
+    except Exception:
+        return None
+
+
 def pick_device(want: str) -> str:
     import torch
 
@@ -370,6 +401,9 @@ class Env(base.Env):
         self.torch = torch
         self.dev = device
         self.dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[dtype]
+        # Mixed precision on NVIDIA: bf16 where the GPU has it (RTX 30+ / A100 / L4), else fp16 with a
+        # loss scaler (T4 / P100 / V100, e.g. Kaggle and Colab), with the weights kept in fp32.
+        self.amp = (torch.bfloat16 if bf16_native(torch) else torch.float16) if device == "cuda" else None
         self.model_id = model_id
         emit("stage", stage="load", detail=f"Loading {model_id} (downloaded once)…")
         self.proc = WhisperProcessor.from_pretrained(model_id)
@@ -385,8 +419,8 @@ class Env(base.Env):
         self.langs = {c: i for c, i in self.langs.items() if i is not None and i != self.tok.unk_token_id}
 
     def autocast(self):
-        if self.dev == "cuda":
-            return self.torch.autocast("cuda", dtype=self.torch.bfloat16)
+        if self.amp is not None:
+            return self.torch.autocast("cuda", dtype=self.amp)
         return contextlib.nullcontext()
 
     def features(self, audio):
@@ -527,13 +561,15 @@ def run(args) -> int:
         return 2
 
     device = pick_device(args.device)
-    dtype = args.dtype or {"cuda": "bf16", "mps": "fp32", "cpu": "fp32"}[device]
+    dtype = args.dtype or default_dtype(device)
     bs = args.batch or {"cuda": 4, "mps": 2, "cpu": 1}[device]
     accum = max(1, round((args.clips_per_update or 8) / bs))
     emit(
         "setup",
         device=device,
         dtype=dtype,
+        amp=amp_name(device),
+        gpu=gpu_name(device),
         model=args.model,
         batch=bs,
         accum=accum,
@@ -610,6 +646,8 @@ def run(args) -> int:
     if args.smoke:
         check_every = 2
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.01)
+    # fp16 autocast (GPUs without bf16): scale the loss so small gradients don't round to zero.
+    scaler = torch.amp.GradScaler("cuda", enabled=env.amp == torch.float16)
     warm = max(1, steps_planned // 10)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warm) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / steps_planned))))
     test_s_est = (time.time() - te) - check_s
@@ -677,7 +715,7 @@ def run(args) -> int:
                 skipped += 1
                 log("skipped a batch: the loss wasn't a number (try --dtype fp32)")
                 continue
-            (loss / accum).backward()
+            scaler.scale(loss / accum).backward()
             losses.append(loss.item())
             clips_seen += len(part)
             for w, cl in zip(part, clip_losses):
@@ -690,8 +728,10 @@ def run(args) -> int:
             micro += 1
             if micro % accum and i + bs < len(order):
                 continue
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(params, 1.0)
-            opt.step()
+            scaler.step(opt)  # skips the update when fp16 gradients overflowed
+            scaler.update()
             sched.step()
             opt.zero_grad(set_to_none=True)
             step += 1
@@ -959,6 +999,111 @@ def publish_again(data: Path) -> int:
     return 0 if "published" in out else 1
 
 
+# ---------------------------------------------------------------- songs to / from a private Hugging Face dataset
+# For training somewhere else (Kaggle / Colab notebook, see training/kaggle/): `push-data` on the computer
+# with the songs, `pull-data` there. Only the clips (audio.wav + song.json) and the split go up, privately.
+DATA_REPO_NAME = "mlp-training-songs"
+DATA_FILES = ["songs/*/song.json", "songs/*/audio.wav"]
+SHARED_JSON = ("split.json", "langs.json")  # merged both ways, so a song keeps its side (train / test) everywhere
+
+
+def merge_shared(data: Path, remote_dir: Path) -> None:
+    """Fold the other side's split.json / langs.json into ours. Ours wins; a song never moves between train and test."""
+    for name in SHARED_JSON:
+        rp, lp = remote_dir / name, data / name
+        if not rp.is_file():
+            continue
+        try:
+            remote = json.loads(rp.read_text(encoding="utf-8"))
+            local = json.loads(lp.read_text(encoding="utf-8")) if lp.is_file() else {}
+        except ValueError:
+            continue
+        if name == "split.json":
+            held, train = set(local.get("heldOut", [])), set(local.get("train", []))
+            for k in remote.get("heldOut", []):
+                if k not in train:
+                    held.add(k)
+            for k in remote.get("train", []):
+                if k not in held:
+                    train.add(k)
+            merged = {"heldOut": sorted(held), "train": sorted(train)}
+        else:
+            merged = {**remote, **local}
+        lp.write_text(json.dumps(merged, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def data_repo(data: Path, api, repo: str | None) -> str:
+    if repo:
+        return repo
+    p = data / "kaggle.json"
+    with contextlib.suppress(ValueError, OSError):
+        if p.is_file() and json.loads(p.read_text(encoding="utf-8")).get("dataset"):
+            return json.loads(p.read_text(encoding="utf-8"))["dataset"]
+    return f"{api.whoami()['name']}/{DATA_REPO_NAME}"
+
+
+def push_data(data: Path, repo: str | None = None) -> int:
+    """Upload the songs (and split / langs) to a PRIVATE dataset; songs removed here are removed there too.
+    Files that are already there aren't sent again (Hugging Face matches them by their hash)."""
+    import tempfile
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi()
+    try:
+        repo = data_repo(data, api, repo)
+    except Exception as e:
+        emit("error", message=f"Not connected to Hugging Face ({type(e).__name__}). Run: bash train.sh hf")
+        return 2
+    songs = base.load_songs(data)
+    if not songs:
+        emit("error", message=f"No songs in {data / 'songs'} yet.")
+        return 2
+    api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in SHARED_JSON:
+            with contextlib.suppress(Exception):
+                hf_hub_download(repo, name, repo_type="dataset", local_dir=tmp)
+        merge_shared(data, Path(tmp))
+    base.split_songs(songs, data)  # every song gets its side here, before the notebook sees it
+    mb = sum(s["audio"].stat().st_size for s in songs) / 1e6
+    emit("stage", stage="upload", detail=f"Sending {len(songs)} songs ({mb:,.0f} MB; songs already there are skipped) to the private dataset {repo}…")
+    api.upload_folder(
+        repo_id=repo,
+        repo_type="dataset",
+        folder_path=str(data),
+        allow_patterns=[*DATA_FILES, *SHARED_JSON],
+        delete_patterns=["songs/**"],
+        commit_message=f"MLP training songs ({len(songs)})",
+    )
+    (data / "kaggle.json").write_text(json.dumps({"dataset": repo, "songs": len(songs), "at": datetime.now(timezone.utc).isoformat()}, indent=1), encoding="utf-8")
+    emit("pushed", dataset=repo, songs=len(songs), mb=round(mb), url=f"https://huggingface.co/datasets/{repo}")
+    return 0
+
+
+def pull_data(data: Path, repo: str) -> int:
+    """Download the songs from the private dataset into DIR (e.g. on Kaggle)."""
+    from huggingface_hub import snapshot_download
+
+    data.mkdir(parents=True, exist_ok=True)
+    emit("stage", stage="download", detail=f"Downloading the songs from {repo}…")
+    with contextlib.suppress(FileNotFoundError):
+        shutil.rmtree(data / "songs")  # songs removed from the dataset must not linger here
+    snapshot_download(repo, repo_type="dataset", local_dir=str(data), allow_patterns=[*DATA_FILES, *SHARED_JSON])
+    emit("pulled", dataset=repo, songs=len(base.load_songs(data)))
+    return 0
+
+
+def push_shared(data: Path, repo: str) -> int:
+    """After a run elsewhere: send split.json / langs.json back, so new songs keep their side next time."""
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    ops = [CommitOperationAdd(n, str(data / n)) for n in SHARED_JSON if (data / n).is_file()]
+    if ops:
+        HfApi().create_commit(repo, repo_type="dataset", operations=ops, commit_message="split / languages after a training run")
+    return 0
+
+
 def find_quantize() -> Path | None:
     for name in ("whisper-quantize", "quantize"):
         p = shutil.which(name)
@@ -983,6 +1128,15 @@ def main() -> int:
     hl = sub.add_parser("hf-login", help="one time: Hugging Face token (read from stdin) → creates <you>/mlp-whisper-tuned")
     hl.add_argument("--data", required=True)
     hl.add_argument("--private", action="store_true", help="make the repo private (default: public, so the app needs no token)")
+    pd = sub.add_parser("push-data", help="send the songs to a private Hugging Face dataset (for training on Kaggle / Colab)")
+    pd.add_argument("--data", required=True)
+    pd.add_argument("--repo", help="default: <you>/mlp-training-songs")
+    gd = sub.add_parser("pull-data", help="download the songs from that dataset into --data")
+    gd.add_argument("--data", required=True)
+    gd.add_argument("--repo", required=True)
+    gs = sub.add_parser("push-split", help="send split.json / langs.json back to that dataset")
+    gs.add_argument("--data", required=True)
+    gs.add_argument("--repo", required=True)
     pb = sub.add_parser("publish", help="upload the last run (and its model when adopted) to Hugging Face again")
     pb.add_argument("--data", required=True)
     r = sub.add_parser("run", help="train (defaults come from <data>/settings.json, see train_settings.py; flags win)")
@@ -1022,6 +1176,15 @@ def main() -> int:
         return 0
     if a.cmd == "hf-login":
         return hf_login(Path(a.data).expanduser(), sys.stdin.readline(), not a.private)
+    if a.cmd in ("push-data", "pull-data", "push-split"):
+        d = Path(a.data).expanduser()
+        os.environ.setdefault("HF_HOME", str(d / "hf-cache")) if a.cmd == "push-data" else None
+        fn = {"push-data": push_data, "pull-data": pull_data, "push-split": push_shared}[a.cmd]
+        try:
+            return fn(d, a.repo)
+        except Exception as e:
+            emit("error", message=f"{type(e).__name__}: {e}")
+            return 1
     if a.cmd == "publish":
         os.environ.setdefault("HF_HOME", str(Path(a.data).expanduser() / "hf-cache"))
         return publish_again(Path(a.data).expanduser())
