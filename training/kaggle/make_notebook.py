@@ -27,6 +27,8 @@ code("""
 HOURS = 10            # Kaggle ends a GPU session at 12 h; setup + measuring + export + upload fit in the rest
 DATASET = "Purpleed/mlp-training-songs"     # private dataset made by `train.sh kaggle`
 MODEL_REPO = "Purpleed/mlp-whisper-tuned"   # where an adopted model goes (the app's default)
+VOCALS = "both"       # "both": learn from the isolated singing and the full mix, measure on the singing (how the
+                      # app writes AI lyrics); "only": singing only; "off": full mix only (like the Mac)
 SMOKE = False         # True: a 5-minute check of the whole pipeline (never adopted)
 EXTRA = []            # more mlp_tune.py run flags, e.g. ["--lr", "1e-4", "--rank", "32"]
 BRANCH = "main"       # branch of github.com/Purpleeds/MLP to take the trainer from
@@ -80,13 +82,21 @@ sh([sys.executable, str(SRC / "mlp_tune.py"), "pull-data", "--data", str(DATA), 
 sh([sys.executable, str(SRC / "mlp_tune.py"), "stats", "--data", str(DATA)])
 """)
 code("""
+# ---- vocal isolation (the app's model, on the GPU); each song is done once and saved in the dataset
+if VOCALS != "off":
+    sh(f"{sys.executable} -m pip install -q onnxruntime-gpu 2>&1 | tail -1 || true")
+    sh([sys.executable, "-u", str(SRC / "vocals.py"), "--data", str(DATA)])
+    if not SMOKE:
+        sh([sys.executable, str(SRC / "mlp_tune.py"), "push-vocals", "--data", str(DATA), "--repo", DATASET])
+""")
+code("""
 # ---- train (log: /kaggle/working/latest.log; on the Mac `python training/dashboard.py latest.log` replays it)
 import time
 def fmt_err(v): return "—" if v is None else f"{v:.1%}"
 def hms(s): s = int(s or 0); return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 cmd = [sys.executable, "-u", str(SRC / "mlp_tune.py"), "run", "--data", str(DATA), "--device", "cuda",
-       "--max-hours", str(1 if SMOKE else HOURS)] + (["--quantize", str(q)] if q.is_file() else []) + (["--smoke"] if SMOKE else []) + list(EXTRA)
+       "--max-hours", str(1 if SMOKE else HOURS), "--vocals", VOCALS] +(["--quantize", str(q)] if q.is_file() else []) + (["--smoke"] if SMOKE else []) + list(EXTRA)
 print("$", " ".join(cmd), flush=True)
 log = open(OUT / "latest.log", "w", encoding="utf-8")
 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1)

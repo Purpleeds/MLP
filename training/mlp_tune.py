@@ -487,7 +487,34 @@ def song_name(s: dict) -> str:
     return s.get("title") or song_id(s)
 
 
-def evaluate_songs(env, ws: list[dict], by_id: dict, audio: dict, langs: dict, batch: int) -> dict:
+class Clips:
+    """Clip audio from the mix (audio.wav) or the isolated singing (vocals.wav, made by vocals.py).
+
+    mode "off": always the mix. "only": vocals wherever a song has them. "both": training clips are the
+    vocals or the mix at random (so the model copes with either), measuring uses the vocals, which is
+    what the app transcribes when it writes AI lyrics with vocal isolation on.
+    """
+
+    def __init__(self, mode: str = "off"):
+        self.mode = mode
+        self.mix: dict = {}
+        self.voc: dict = {}
+
+    def vocals_of(self, song: dict) -> Path | None:
+        p = song["dir"] / "vocals.wav"
+        return p if self.mode != "off" and p.is_file() else None
+
+    def get(self, song: dict, a: float, b: float, train: bool = False):
+        v = self.vocals_of(song)
+        if v is not None and (self.mode == "only" or not train or random.random() < 0.5):
+            return base.clip_audio(self.voc, {**song, "audio": v}, a, b)
+        return base.clip_audio(self.mix, song, a, b)
+
+    def mixed(self, song: dict, a: float, b: float):
+        return base.clip_audio(self.mix, song, a, b)
+
+
+def evaluate_songs(env, ws: list[dict], by_id: dict, clips: Clips, langs: dict, batch: int) -> dict:
     """Like mlp_train.evaluate (pooled error over all clips), plus the error of each song."""
     per: dict[str, list] = {}
     by_lang: dict[str, list[dict]] = {}
@@ -496,7 +523,7 @@ def evaluate_songs(env, ws: list[dict], by_id: dict, audio: dict, langs: dict, b
     for lang, group in by_lang.items():
         for i in range(0, len(group), batch):
             part = group[i : i + batch]
-            hyps = env.generate([base.clip_audio(audio, by_id[w["song"]], w["from"], w["to"]) for w in part], lang)
+            hyps = env.generate([clips.get(by_id[w["song"]], w["from"], w["to"]) for w in part], lang)
             for w, h in zip(part, hyps):
                 per.setdefault(w["song"], []).append((base.join_text(w["lines"], lang), h, lang))
     pairs = [p for v in per.values() for p in v]
@@ -586,6 +613,7 @@ def run(args) -> int:
             "minGainPct": args.min_gain,
             "testSharePct": args.test_share,
             "varyLoudness": args.vary_loudness,
+            "vocals": args.vocals,
             "upload": args.upload,
         },
         settingsFile=str(train_settings.path_of(data)) if train_settings.path_of(data).is_file() else None,
@@ -601,7 +629,10 @@ def run(args) -> int:
 
     env = Env(data, args.model, device, dtype)
     torch = env.torch
-    audio: dict = {}
+    clips = Clips(args.vocals)
+    if args.vocals != "off":
+        have = sum(1 for s in songs if clips.vocals_of(s))
+        emit("log", message=f"vocals ({args.vocals}): {have} of {len(songs)} songs have isolated vocals" + ("" if have == len(songs) else "; the rest use the mix (run vocals.py)"))
     langs_p = data / "langs.json"
     langs = json.loads(langs_p.read_text(encoding="utf-8")) if langs_p.is_file() else {}
     for s in songs:
@@ -610,12 +641,12 @@ def run(args) -> int:
             langs[k] = s["lang"]
         elif k not in langs:
             first = next(iter(windows(s)), None)
-            langs[k] = env.detect_language(base.clip_audio(audio, s, first["from"], first["to"])) if first else "en"
+            langs[k] = env.detect_language(clips.mixed(s, first["from"], first["to"])) if first else "en"
     langs_p.write_text(json.dumps(langs, ensure_ascii=False, indent=1), encoding="utf-8")
 
     def measure(ws):
         t = time.time()
-        r = evaluate_songs(env, ws, by_id, audio, langs, batch=max(1, bs * 2))
+        r = evaluate_songs(env, ws, by_id, clips, langs, batch=max(1, bs * 2))
         env.free()
         r["seconds"] = round(time.time() - t, 1)
         return r
@@ -701,7 +732,7 @@ def run(args) -> int:
             part = order[i : i + bs]
             feats, labels = [], []
             for w in part:
-                a = base.clip_audio(audio, by_id[w["song"]], w["from"], w["to"])
+                a = clips.get(by_id[w["song"]], w["from"], w["to"], train=True)
                 gain = 10 ** (random.uniform(-6, 3) / 20) if args.vary_loudness else 1.0  # loudness differs between players / masters
                 feats.append(env.features(a * gain))
                 labels.append(env.labels(w, langs[w["song"]], w["timestamps"] and random.random() < 0.5))
@@ -820,6 +851,7 @@ def run(args) -> int:
     result = {
         "at": datetime.now(timezone.utc).isoformat(),
         "smoke": bool(args.smoke),
+        "vocals": args.vocals,
         "base": args.model,
         "device": device,
         "songs": len(songs),
@@ -1004,6 +1036,7 @@ def publish_again(data: Path) -> int:
 # with the songs, `pull-data` there. Only the clips (audio.wav + song.json) and the split go up, privately.
 DATA_REPO_NAME = "mlp-training-songs"
 DATA_FILES = ["songs/*/song.json", "songs/*/audio.wav"]
+VOCALS_FILES = "songs/*/vocals.wav"  # isolated singing (vocals.py), kept in the dataset so it's made once
 SHARED_JSON = ("split.json", "langs.json")  # merged both ways, so a song keeps its side (train / test) everywhere
 
 
@@ -1073,7 +1106,7 @@ def push_data(data: Path, repo: str | None = None) -> int:
         repo_type="dataset",
         folder_path=str(data),
         allow_patterns=[*DATA_FILES, *SHARED_JSON],
-        delete_patterns=["songs/**"],
+        delete_patterns=DATA_FILES,  # vocals.wav made on the GPU (push-vocals) stays
         commit_message=f"MLP training songs ({len(songs)})",
     )
     (data / "kaggle.json").write_text(json.dumps({"dataset": repo, "songs": len(songs), "at": datetime.now(timezone.utc).isoformat()}, indent=1), encoding="utf-8")
@@ -1089,7 +1122,7 @@ def pull_data(data: Path, repo: str) -> int:
     emit("stage", stage="download", detail=f"Downloading the songs from {repo}…")
     with contextlib.suppress(FileNotFoundError):
         shutil.rmtree(data / "songs")  # songs removed from the dataset must not linger here
-    snapshot_download(repo, repo_type="dataset", local_dir=str(data), allow_patterns=[*DATA_FILES, *SHARED_JSON])
+    snapshot_download(repo, repo_type="dataset", local_dir=str(data), allow_patterns=[*DATA_FILES, VOCALS_FILES, *SHARED_JSON])
     emit("pulled", dataset=repo, songs=len(base.load_songs(data)))
     return 0
 
@@ -1101,6 +1134,17 @@ def push_shared(data: Path, repo: str) -> int:
     ops = [CommitOperationAdd(n, str(data / n)) for n in SHARED_JSON if (data / n).is_file()]
     if ops:
         HfApi().create_commit(repo, repo_type="dataset", operations=ops, commit_message="split / languages after a training run")
+    return 0
+
+
+def push_vocals(data: Path, repo: str) -> int:
+    """Send isolated vocals (vocals.py) to the dataset, so the next run doesn't isolate them again."""
+    from huggingface_hub import HfApi
+
+    n = len(list((data / "songs").glob("*/vocals.wav")))
+    if n:
+        emit("stage", stage="upload", detail=f"Saving the isolated vocals of {n} songs in {repo} (only new ones are sent)…")
+        HfApi().upload_folder(repo_id=repo, repo_type="dataset", folder_path=str(data), allow_patterns=[VOCALS_FILES], commit_message=f"isolated vocals ({n} songs)")
     return 0
 
 
@@ -1137,6 +1181,9 @@ def main() -> int:
     gs = sub.add_parser("push-split", help="send split.json / langs.json back to that dataset")
     gs.add_argument("--data", required=True)
     gs.add_argument("--repo", required=True)
+    gv = sub.add_parser("push-vocals", help="send songs/*/vocals.wav (vocals.py) to that dataset")
+    gv.add_argument("--data", required=True)
+    gv.add_argument("--repo", required=True)
     pb = sub.add_parser("publish", help="upload the last run (and its model when adopted) to Hugging Face again")
     pb.add_argument("--data", required=True)
     r = sub.add_parser("run", help="train (defaults come from <data>/settings.json, see train_settings.py; flags win)")
@@ -1156,6 +1203,7 @@ def main() -> int:
     r.add_argument("--min-gain", type=float, default=1.0, help="adopt only when this many %% better than the original on the test songs")
     r.add_argument("--test-share", type=int, default=20, help="%% of new songs kept as test songs (songs already sorted stay)")
     r.add_argument("--vary-loudness", action=argparse.BooleanOptionalAction, default=True, help="random gain −6…+3 dB per clip")
+    r.add_argument("--vocals", default="off", choices=["off", "only", "both"], help="train / measure on the isolated singing (songs/*/vocals.wav from vocals.py): both = training clips at random vocals or mix, measured on vocals")
     r.add_argument("--upload", action=argparse.BooleanOptionalAction, default=True, help="send the result to Hugging Face (when connected)")
     r.add_argument("--smoke", action="store_true", help="a few steps on a few clips, to check the pipeline (never adopted)")
     r.add_argument("--export", action="store_true", help="convert to ggml even when the model isn't adopted")
@@ -1176,10 +1224,10 @@ def main() -> int:
         return 0
     if a.cmd == "hf-login":
         return hf_login(Path(a.data).expanduser(), sys.stdin.readline(), not a.private)
-    if a.cmd in ("push-data", "pull-data", "push-split"):
+    if a.cmd in ("push-data", "pull-data", "push-split", "push-vocals"):
         d = Path(a.data).expanduser()
         os.environ.setdefault("HF_HOME", str(d / "hf-cache")) if a.cmd == "push-data" else None
-        fn = {"push-data": push_data, "pull-data": pull_data, "push-split": push_shared}[a.cmd]
+        fn = {"push-data": push_data, "pull-data": pull_data, "push-split": push_shared, "push-vocals": push_vocals}[a.cmd]
         try:
             return fn(d, a.repo)
         except Exception as e:
