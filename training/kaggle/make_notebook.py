@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+"""Writes the Kaggle notebook. Run: python3 training/kaggle/make_notebook.py training/kaggle/mlp_kaggle.ipynb"""
 import json, sys
 cells = []
 def md(s): cells.append({"cell_type": "markdown", "metadata": {}, "source": s.strip("\n").splitlines(True)})
