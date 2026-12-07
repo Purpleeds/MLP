@@ -78,6 +78,24 @@ jobs:
           fi
           npx tauri build --bundles ${{ matrix.bundles }} "${extra[@]}"
 
+      # macOS: the app is ad-hoc signed (bundle.macOS.signingIdentity "-"; no Apple Developer ID). An app
+      # whose signature doesn't cover its files is reported as "MLP is damaged and can't be opened" on Apple
+      # Silicon, so check the signature of the .app and of the copy inside the .dmg.
+      - name: Check the Mac app signature
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          app=src-tauri/target/release/bundle/macos/MLP.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app" 2>&1 | grep -E "^(Identifier|Format|Signature)="
+          codesign -dv "$app" 2>&1 | grep -q "^Signature=adhoc"
+          for b in "$app"/Contents/MacOS/*; do echo "$b: $(lipo -archs "$b")"; done
+          dmg=$(ls src-tauri/target/release/bundle/dmg/*.dmg | head -n 1)
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+          codesign --verify --deep --strict --verbose=2 "$mnt/MLP.app"
+          hdiutil detach "$mnt"
+
       - name: Portable exe (Windows)
         if: runner.os == 'Windows'
         run: node scripts/build-portable.mjs
@@ -122,6 +140,13 @@ jobs:
           name: mlp-windows-latest
           path: bundle
 
+      # The Mac build may have failed; the Windows files are published either way.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: mlp-macos-latest
+          path: mac
+
       - name: Find the installer
         id: files
         run: |
@@ -132,6 +157,9 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "setup=$setup" >> "$GITHUB_OUTPUT"
           echo "portable=$portable" >> "$GITHUB_OUTPUT"
+          dmg=$(ls mac/dmg/*_"$version"_*.dmg 2> /dev/null | head -n 1 || true)
+          echo "dmg=$dmg" >> "$GITHUB_OUTPUT"
+          echo "Mac: ${dmg:-none (Mac build failed)}"
           echo "Installer: $setup ($(du -h "$setup" | cut -f1))"
           echo "Portable: $portable ($(du -h "$portable" | cut -f1))"
 
@@ -140,6 +168,7 @@ jobs:
         env:
           SETUP: ${{ steps.files.outputs.setup }}
           PORTABLE: ${{ steps.files.outputs.portable }}
+          DMG: ${{ steps.files.outputs.dmg }}
           VERSION: ${{ steps.files.outputs.version }}
         run: |
           set -euo pipefail
@@ -156,9 +185,13 @@ jobs:
           mkdir -p out
           cp "$SETUP" out/MLP-nightly-setup.exe
           cp "$PORTABLE" out/MLP-nightly-portable.exe
+          files=(out/MLP-nightly-setup.exe out/MLP-nightly-portable.exe)
+          if [ -n "$DMG" ]; then cp "$DMG" out/MLP-nightly-mac.dmg; files+=(out/MLP-nightly-mac.dmg); fi
           notes="Automatic build of main at ${GITHUB_SHA::7} ($(date -u +%Y-%m-%d), version $VERSION). Newest changes, not always finished.
 
           Download **MLP-nightly-setup.exe** below and run it (no admin needed). Or take **MLP-nightly-portable.exe**: one file that runs without installing (keep it anywhere; it doesn't update itself). Neither is code-signed yet, so SmartScreen may warn: More info, then Run anyway.
+
+          Mac (Apple Silicon): **MLP-nightly-mac.dmg**. Drag MLP to Applications. It isn't signed with an Apple Developer ID, so the first time macOS refuses to open it: run \`xattr -cr /Applications/MLP.app\` in Terminal once (or System Settings → Privacy & Security → Open Anyway).
 
           Stable versions: https://github.com/$GH_REPO/releases/latest"
           # Move the nightly tag to this commit and swap the file. If the tag can't be moved (GitHub refuses
@@ -166,21 +199,23 @@ jobs:
           if gh release view nightly > /dev/null 2>&1 &&
              gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true > /dev/null; then
             gh release edit nightly --prerelease --draft=false --title "MLP nightly" --notes "$notes"
-            gh release upload nightly out/MLP-nightly-setup.exe out/MLP-nightly-portable.exe --clobber
+            gh release upload nightly "${files[@]}" --clobber
           else
             gh release delete nightly --cleanup-tag --yes > /dev/null 2>&1 || true
             gh api -X DELETE "repos/$GH_REPO/git/refs/tags/nightly" > /dev/null 2>&1 || true
-            gh release create nightly out/MLP-nightly-setup.exe out/MLP-nightly-portable.exe --prerelease --latest=false \
+            gh release create nightly "${files[@]}" --prerelease --latest=false \
               --target "$GITHUB_SHA" --title "MLP nightly" --notes "$notes"
           fi
           echo "https://github.com/$GH_REPO/releases/download/nightly/MLP-nightly-setup.exe"
           echo "https://github.com/$GH_REPO/releases/download/nightly/MLP-nightly-portable.exe"
+          if [ -n "$DMG" ]; then echo "https://github.com/$GH_REPO/releases/download/nightly/MLP-nightly-mac.dmg"; fi
 
       - name: Versioned release (tag v*)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           SETUP: ${{ steps.files.outputs.setup }}
           PORTABLE: ${{ steps.files.outputs.portable }}
+          DMG: ${{ steps.files.outputs.dmg }}
           VERSION: ${{ steps.files.outputs.version }}
         run: |
           set -euo pipefail
@@ -192,9 +227,11 @@ jobs:
           mkdir -p out
           cp "$SETUP" out/MLP-setup.exe
           cp "$PORTABLE" out/MLP-portable.exe
+          extra=()
+          if [ -n "$DMG" ]; then cp "$DMG" out/MLP-mac.dmg; extra=(out/MLP-mac.dmg); fi
           if gh release view "$tag" > /dev/null 2>&1; then
             # Made by hand (scripts/release.mjs): keep its signed installer and latest.json, add the fixed-name copies.
-            gh release upload "$tag" out/MLP-setup.exe out/MLP-portable.exe --clobber
+            gh release upload "$tag" out/MLP-setup.exe out/MLP-portable.exe "${extra[@]}" --clobber
             exit 0
           fi
           if [ ! -f "$SETUP.sig" ]; then
@@ -206,6 +243,6 @@ jobs:
             --arg url "https://github.com/$GH_REPO/releases/download/$tag/$(jq -rn --arg n "$name" '$n|@uri')" \
             '{version: $v, notes: "", pub_date: $date, platforms: {"windows-x86_64": {signature: $sig, url: $url}}}' \
             > out/latest.json
-          gh release create "$tag" "$SETUP" "$SETUP.sig" out/latest.json out/MLP-setup.exe out/MLP-portable.exe \
+          gh release create "$tag" "$SETUP" "$SETUP.sig" out/latest.json out/MLP-setup.exe out/MLP-portable.exe "${extra[@]}" \
             --verify-tag --latest --title "MLP $VERSION" --generate-notes
           echo "https://github.com/$GH_REPO/releases/latest/download/MLP-setup.exe"

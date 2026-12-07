@@ -48,6 +48,14 @@ Windows hides new tray icons under the **^** arrow near the clock — drag the M
 
 The app also builds for macOS (dmg) and Linux (deb, AppImage) — `.github/workflows/build.yml` builds and tests all three on GitHub. There it follows players through MPRIS (Linux) or AppleScript for Spotify and Music (macOS). Listening to the player (AI auto-sync, AI lyrics), the taskbar bar and the covered-window check are Windows-only for now. These builds haven't been tried on a real Mac or Linux PC yet.
 
+Mac download (Apple Silicon): https://github.com/Purpleeds/MLP/releases/download/nightly/MLP-nightly-mac.dmg. Open it and drag MLP to Applications. The app is ad-hoc signed, not signed with an Apple Developer ID, so macOS blocks the first start ("can't be opened" / "Apple could not verify…"). Run this once in Terminal, then open MLP normally:
+
+```sh
+xattr -cr /Applications/MLP.app
+```
+
+Or: try to open MLP, then System Settings → Privacy & Security → Open Anyway. MLP asks once for permission to control Spotify / Music; allow it so it can see what's playing.
+
 ## Build from source
 
 Requirements: Windows 10/11, Node.js 20+, Rust (stable, MSVC) and Visual Studio C++ build tools.

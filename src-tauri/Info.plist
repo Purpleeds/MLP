@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- macOS: MLP reads and controls Spotify / Music through AppleScript (media_unix.rs); without this
+       text macOS refuses those Apple Events instead of asking. Merged into the bundle's Info.plist. -->
+  <key>NSAppleEventsUsageDescription</key>
+  <string>MLP reads what Spotify or Music is playing to show its lyrics, and sends play / pause / skip.</string>
+</dict>
+</plist>

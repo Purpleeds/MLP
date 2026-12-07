@@ -50,7 +50,9 @@
     "longDescription": "Always-on-top floating lyrics window with word-by-word fill, romanization and display modes, using LRCLIB lyrics.",
     "category": "Music",
     "macOS": {
-      "minimumSystemVersion": "13.4"
+      "minimumSystemVersion": "13.4",
+      "signingIdentity": "-",
+      "hardenedRuntime": false
     },
     "windows": {
       "nsis": {
