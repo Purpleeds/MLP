@@ -96,6 +96,10 @@ jobs:
           echo "$info" | grep -q "^Signature=adhoc"
           for b in "$app"/Contents/MacOS/*; do echo "$b: $(lipo -archs "$b")"; done
           plutil -extract NSAppleEventsUsageDescription raw "$app/Contents/Info.plist"
+          # The bundled MediaRemote adapter (browsers' Now Playing) must load through /usr/bin/perl:
+          # "get" prints the current media as JSON, or null when nothing plays (as on the runner).
+          fw="$app/Contents/Frameworks/MediaRemoteAdapter.framework"
+          /usr/bin/perl "$fw/Resources/mediaremote-adapter.pl" "$fw" get --no-artwork
           hdiutil detach "$mnt"
 
       - name: Portable exe (Windows)

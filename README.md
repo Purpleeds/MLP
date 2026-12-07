@@ -46,7 +46,7 @@ Windows hides new tray icons under the **^** arrow near the clock — drag the M
 
 ## macOS and Linux
 
-The app also builds for macOS (dmg) and Linux (deb, AppImage) — `.github/workflows/build.yml` builds and tests all three on GitHub. There it follows players through MPRIS (Linux) or AppleScript for Spotify and Music (macOS). Listening to the player (AI auto-sync, AI lyrics), the taskbar bar and the covered-window check are Windows-only for now. These builds haven't been tried on a real Mac or Linux PC yet.
+The app also builds for macOS (dmg) and Linux (deb, AppImage) — `.github/workflows/build.yml` builds and tests all three on GitHub. There it follows players through MPRIS (Linux) or the Mac's Now Playing info (macOS: browsers such as Safari / Chrome / Firefox, Spotify, Music; read through the bundled [mediaremote-adapter](https://github.com/ungive/mediaremote-adapter), with AppleScript for Spotify and Music as the fallback). Listening to the player (AI auto-sync, AI lyrics), the taskbar bar and the covered-window check are Windows-only for now. These builds haven't been tried on a real Mac or Linux PC yet.
 
 Mac download (Apple Silicon): https://github.com/Purpleeds/MLP/releases/download/nightly/MLP-nightly-mac.dmg. Open it and drag MLP to Applications. The app is ad-hoc signed, not signed with an Apple Developer ID, so macOS blocks the first start ("can't be opened" / "Apple could not verify…"). Run this once in Terminal, then open MLP normally:
 
