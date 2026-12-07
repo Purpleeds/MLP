@@ -80,20 +80,22 @@ jobs:
 
       # macOS: the app is ad-hoc signed (bundle.macOS.signingIdentity "-"; no Apple Developer ID). An app
       # whose signature doesn't cover its files is reported as "MLP is damaged and can't be opened" on Apple
-      # Silicon, so check the signature of the .app and of the copy inside the .dmg.
+      # Silicon, so check the signature of the app inside the .dmg (tauri removes the loose .app after
+      # making the dmg).
       - name: Check the Mac app signature
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          app=src-tauri/target/release/bundle/macos/MLP.app
-          codesign --verify --deep --strict --verbose=2 "$app"
-          codesign -dv "$app" 2>&1 | grep -E "^(Identifier|Format|Signature)="
-          codesign -dv "$app" 2>&1 | grep -q "^Signature=adhoc"
-          for b in "$app"/Contents/MacOS/*; do echo "$b: $(lipo -archs "$b")"; done
           dmg=$(ls src-tauri/target/release/bundle/dmg/*.dmg | head -n 1)
           mnt=$(mktemp -d)
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
-          codesign --verify --deep --strict --verbose=2 "$mnt/MLP.app"
+          app="$mnt/MLP.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          info=$(codesign -dv "$app" 2>&1)
+          echo "$info" | grep -E "^(Identifier|Format|Signature|CodeDirectory)="
+          echo "$info" | grep -q "^Signature=adhoc"
+          for b in "$app"/Contents/MacOS/*; do echo "$b: $(lipo -archs "$b")"; done
+          plutil -extract NSAppleEventsUsageDescription raw "$app/Contents/Info.plist"
           hdiutil detach "$mnt"
 
       - name: Portable exe (Windows)
