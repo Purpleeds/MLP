@@ -32,7 +32,8 @@ MODEL_REPO = "Purpleed/mlp-whisper-tuned"   # where an adopted model goes (the a
 VOCALS = "both"       # "both": learn from the isolated singing and the full mix, measure on the singing (how the
                       # app writes AI lyrics); "only": singing only; "off": full mix only (like the Mac)
 SMOKE = False         # True: a 5-minute check of the whole pipeline (never adopted)
-EXTRA = []            # more mlp_tune.py run flags, e.g. ["--lr", "1e-4", "--rank", "32"]
+# Gentler than mlp_tune's defaults: run 1 (5 passes, lr 5e-5, rank 16, 2 check songs) made a few songs loop
+EXTRA = ["--max-epochs", "2", "--lr", "2e-5", "--rank", "8", "--check-songs", "6"]  # more mlp_tune.py run flags
 BRANCH = "main"       # branch of github.com/Purpleeds/MLP to take the trainer from
 """)
 code("""
