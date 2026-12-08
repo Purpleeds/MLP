@@ -129,6 +129,12 @@ for line in p.stdout:
     elif k == "check":
         tag = " (original)" if e.get("original") else (" ★ best" if e.get("improved") else "")
         print(f"  check {e['check']}: {fmt_err(e.get('error'))}{tag} · best {fmt_err(e.get('best'))}", flush=True)
+    elif k == "screen":
+        print(f"  screened {e['done']}/{e['total']} songs ({hms(e.get('elapsedS'))})", flush=True)
+    elif k == "screened":
+        print(f"  ✂ {e.get('detail')}", flush=True)
+        for d in e.get("doubtful", []):
+            print(f"     heard {fmt_err(d.get('hit'))} of the words · error {fmt_err(d.get('error'))}   {d['song']}", flush=True)
     elif k in ("early-stop", "stopping"):
         print(f"  ■ {e.get('detail')}", flush=True)
     elif k == "log":
@@ -159,7 +165,8 @@ code("""
 # ---- keep the test / training split the same next time (new songs got their side in this run)
 if result and not SMOKE:
     sh([sys.executable, str(SRC / "mlp_tune.py"), "push-split", "--data", str(DATA), "--repo", DATASET])
-shutil.copy(DATA / "split.json", OUT / "split.json") if (DATA / "split.json").is_file() else None
+for n in ("split.json", "screen.json"):
+    shutil.copy(DATA / n, OUT / n) if (DATA / n).is_file() else None
 """)
 nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
       "language_info": {"name": "python"}, "kaggle": {"accelerator": "nvidiaTeslaT4", "isInternetEnabled": True, "isGpuEnabled": True}},
