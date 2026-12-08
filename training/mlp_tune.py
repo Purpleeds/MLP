@@ -566,6 +566,80 @@ def evaluate_songs(env, ws: list[dict], by_id: dict, clips: Clips, langs: dict, 
     return res
 
 
+# ---------------------------------------------------------------- screening out songs with the wrong lyrics
+# A song whose file had no artist can get another song's lyrics from LRCLIB (a cover in another language,
+# romaji instead of kana, a different song with the same title). The original model then scores ~100 % on
+# it, and training on it teaches nonsense. Before training, the original model hears a few clips of every
+# song once (cached in screen.json, shared through the dataset like split.json); a song where it hears
+# almost none of the lyrics' words in order is left out of training, checks and tests.
+SCREEN_CLIPS = 3  # clips per song, spread over the song
+SCREEN_MIN_HIT = 0.25  # share of the lyrics' words (characters for CJK) heard, in order
+SCREEN_MAX_ERR = 0.85  # and the error rate is at least this
+SCREEN_MIN_UNITS = 20  # too little text to judge → keep
+
+
+def lcs_len(a: list[str], b: list[str]) -> int:
+    """Longest common subsequence: lyrics units the model heard, in order. Repeat loops add nothing."""
+    if not a or not b:
+        return 0
+    prev = [0] * (len(b) + 1)
+    for x in a:
+        cur = [0]
+        for j, y in enumerate(b, 1):
+            cur.append(prev[j - 1] + 1 if x == y else max(prev[j], cur[j - 1]))
+        prev = cur
+    return prev[-1]
+
+
+def screen_score(pairs: list[tuple[str, str, str | None]]) -> dict:
+    hits = errs = units = 0
+    for ref, hyp, lang in pairs:
+        char = lang in base.CJK
+        r, h = base.norm_units(ref, char), base.norm_units(base.collapse_loops(hyp), char)
+        hits += lcs_len(r, h)
+        errs += base.edits(r, h)
+        units += len(r)
+    return {"hit": round(hits / units, 3) if units else None, "error": round(errs / units, 3) if units else None, "units": units}
+
+
+def wrong_lyrics(r: dict | None) -> bool:
+    return bool(r) and (r.get("units") or 0) >= SCREEN_MIN_UNITS and r["hit"] is not None and r["hit"] < SCREEN_MIN_HIT and r["error"] >= SCREEN_MAX_ERR
+
+
+def screen_windows(song: dict, n: int = SCREEN_CLIPS) -> list[dict]:
+    ws = windows(song)
+    if len(ws) <= n:
+        return ws
+    return [ws[round(i * (len(ws) - 1) / (n - 1))] for i in range(n)] if n > 1 else ws[len(ws) // 2 : len(ws) // 2 + 1]
+
+
+def screen_songs(env, songs: list[dict], clips: "Clips", langs: dict, data: Path, batch: int, measure_new: bool = True) -> dict:
+    """screen.json {song id: {hit, error, units, title}}; songs not in it yet are measured (original model)."""
+    p = data / "screen.json"
+    try:
+        done = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    except ValueError:
+        done = {}
+    todo = [s for s in songs if song_id(s) not in done] if measure_new else []
+    if todo:
+        emit("stage", stage="screen", detail=f"Checking that the lyrics fit the singing: {len(todo)} new songs, {SCREEN_CLIPS} clips each…")
+        t = time.time()
+        for n, s in enumerate(todo, 1):
+            ws = screen_windows(s)
+            lang = langs.get(song_id(s), "en")
+            pairs = []
+            for i in range(0, len(ws), batch):
+                part = ws[i : i + batch]
+                hyps = env.generate([clips.get(s, w["from"], w["to"]) for w in part], lang)
+                pairs += [(base.join_text(w["lines"], lang), h, lang) for w, h in zip(part, hyps)]
+            done[song_id(s)] = {**screen_score(pairs), "title": song_name(s)}
+            if n % 10 == 0 or n == len(todo):
+                emit("screen", done=n, total=len(todo), elapsedS=round(time.time() - t))
+                p.write_text(json.dumps(done, ensure_ascii=False, indent=1), encoding="utf-8")
+        env.free()
+    return done
+
+
 # ---------------------------------------------------------------- stopping early (and still testing + uploading)
 # The live view (S key, Ctrl+C twice, or closing its window) and `train.sh stop` write <data>/runs/stop;
 # SIGTERM does the same. The trainer finishes the current step, then measures the best version on the
@@ -608,9 +682,40 @@ def run(args) -> int:
     if len(songs) < 2:
         emit("error", message=f"Need at least 2 songs with audio in {data / 'songs'} (have {len(songs)}).")
         return 2
-    train_s, test_s = base.split_songs(songs, data)
-    train_s, chk_s = check_songs(train_s, args.check_songs)
     by_id = {song_id(s): s for s in songs}
+    device = pick_device(args.device)
+    dtype = args.dtype or default_dtype(device)
+    bs = args.batch or {"cuda": 4, "mps": 2, "cpu": 1}[device]
+    accum = max(1, round((args.clips_per_update or 8) / bs))
+
+    env = Env(data, args.model, device, dtype)
+    torch = env.torch
+    clips = Clips(args.vocals)
+    if args.vocals != "off":
+        have = sum(1 for s in songs if clips.vocals_of(s))
+        emit("log", message=f"vocals ({args.vocals}): {have} of {len(songs)} songs have isolated vocals" + ("" if have == len(songs) else "; the rest use the mix (run vocals.py)"))
+    langs_p = data / "langs.json"
+    langs = json.loads(langs_p.read_text(encoding="utf-8")) if langs_p.is_file() else {}
+    for s in songs:
+        k = song_id(s)
+        if s.get("lang") in env.langs:
+            langs[k] = s["lang"]
+        elif k not in langs:
+            first = next(iter(windows(s)), None)
+            langs[k] = env.detect_language(clips.mixed(s, first["from"], first["to"])) if first else "en"
+    langs_p.write_text(json.dumps(langs, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    train_s, test_s = base.split_songs(songs, data)  # every song keeps its side, also one left out below
+    excluded: list[str] = []
+    if args.screen:
+        sc = screen_songs(env, songs, clips, langs, data, batch=max(1, bs * 2), measure_new=not args.smoke)
+        bad = {k for k, r in sc.items() if wrong_lyrics(r)}
+        excluded = sorted(song_name(by_id[k]) for k in bad if k in by_id)
+        doubtful = sorted(({"song": song_name(by_id[k]), **{x: r.get(x) for x in ("hit", "error")}} for k, r in sc.items() if k in by_id and (r.get("error") or 0) >= 0.6), key=lambda d: d["hit"] or 0)
+        emit("screened", excluded=excluded, doubtful=doubtful, detail=f"Left out {len(excluded)} of {len(songs)} songs whose lyrics don't fit the singing (the original model heard under {SCREEN_MIN_HIT:.0%} of their words)" + (": " + ", ".join(excluded) if excluded else ""))
+        train_s = [s for s in train_s if song_id(s) not in bad]
+        test_s = [s for s in test_s if song_id(s) not in bad]
+    train_s, chk_s = check_songs(train_s, args.check_songs)
     train_w = [w for s in train_s for w in windows(s)]
     test_w = [w for s in test_s for w in windows(s)]
     chk_w = [w for s in chk_s for w in windows(s)]
@@ -620,10 +725,6 @@ def run(args) -> int:
         emit("error", message="Not enough lyrics lines with audio yet (need clips in both the training and test songs).")
         return 2
 
-    device = pick_device(args.device)
-    dtype = args.dtype or default_dtype(device)
-    bs = args.batch or {"cuda": 4, "mps": 2, "cpu": 1}[device]
-    accum = max(1, round((args.clips_per_update or 8) / bs))
     emit(
         "setup",
         device=device,
@@ -657,25 +758,9 @@ def run(args) -> int:
         trainClips=len(train_w),
         checkClips=len(chk_w),
         testClips=len(test_w),
+        excludedSongs=excluded,
     )
-    emit("stage", stage="prepare", detail=f"{len(train_s)} songs to learn from ({len(train_w)} clips), {len(chk_s)} check songs, {len(test_s)} test songs")
-
-    env = Env(data, args.model, device, dtype)
-    torch = env.torch
-    clips = Clips(args.vocals)
-    if args.vocals != "off":
-        have = sum(1 for s in songs if clips.vocals_of(s))
-        emit("log", message=f"vocals ({args.vocals}): {have} of {len(songs)} songs have isolated vocals" + ("" if have == len(songs) else "; the rest use the mix (run vocals.py)"))
-    langs_p = data / "langs.json"
-    langs = json.loads(langs_p.read_text(encoding="utf-8")) if langs_p.is_file() else {}
-    for s in songs:
-        k = song_id(s)
-        if s.get("lang") in env.langs:
-            langs[k] = s["lang"]
-        elif k not in langs:
-            first = next(iter(windows(s)), None)
-            langs[k] = env.detect_language(clips.mixed(s, first["from"], first["to"])) if first else "en"
-    langs_p.write_text(json.dumps(langs, ensure_ascii=False, indent=1), encoding="utf-8")
+    emit("stage", stage="prepare", detail=f"{len(train_s)} songs to learn from ({len(train_w)} clips), {len(chk_s)} check songs, {len(test_s)} test songs" + (f", {len(excluded)} left out (wrong lyrics)" if excluded else ""))
 
     def measure(ws):
         t = time.time()
@@ -891,6 +976,7 @@ def run(args) -> int:
         "trainSongs": len(train_s),
         "checkSongs": len(chk_s),
         "heldOutSongs": len(test_s),
+        "excludedSongs": len(excluded),
         "trainClips": len(train_w),
         "heldOutClips": len(test_w),
         "steps": step,
@@ -1070,7 +1156,7 @@ def publish_again(data: Path) -> int:
 DATA_REPO_NAME = "mlp-training-songs"
 DATA_FILES = ["songs/*/song.json", "songs/*/audio.wav"]
 VOCALS_FILES = "songs/*/vocals.wav"  # isolated singing (vocals.py), kept in the dataset so it's made once
-SHARED_JSON = ("split.json", "langs.json")  # merged both ways, so a song keeps its side (train / test) everywhere
+SHARED_JSON = ("split.json", "langs.json", "screen.json")  # merged both ways, so a song keeps its side (train / test) everywhere
 
 
 def merge_shared(data: Path, remote_dir: Path) -> None:
@@ -1237,6 +1323,7 @@ def main() -> int:
     r.add_argument("--test-share", type=int, default=20, help="%% of new songs kept as test songs (songs already sorted stay)")
     r.add_argument("--vary-loudness", action=argparse.BooleanOptionalAction, default=True, help="random gain −6…+3 dB per clip")
     r.add_argument("--vocals", default="off", choices=["off", "only", "both"], help="train / measure on the isolated singing (songs/*/vocals.wav from vocals.py): both = training clips at random vocals or mix, measured on vocals")
+    r.add_argument("--screen", action=argparse.BooleanOptionalAction, default=True, help="leave out songs whose lyrics don't fit the singing (the original model hears a few clips of each new song once; screen.json)")
     r.add_argument("--upload", action=argparse.BooleanOptionalAction, default=True, help="send the result to Hugging Face (when connected)")
     r.add_argument("--smoke", action="store_true", help="a few steps on a few clips, to check the pipeline (never adopted)")
     r.add_argument("--export", action="store_true", help="convert to ggml even when the model isn't adopted")

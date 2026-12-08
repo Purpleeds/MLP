@@ -68,3 +68,28 @@ class DuplicateSongs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Screen(unittest.TestCase):
+    def test_wrong_lyrics_are_caught(self):
+        ja = "君の知らない物語を歌っている"
+        ru = "План судьбы не раскусить но надеюсь что по сантиметру к тебе приближусь"
+        r = mlp_tune.screen_score([(ru, ja, "ru")] * 3)
+        self.assertTrue(mlp_tune.wrong_lyrics(r), r)
+
+    def test_right_lyrics_with_mistakes_and_loops_stay(self):
+        ref = "is this the real life is this just fantasy caught in a landslide no escape from reality"
+        hyp = "is this the real life is this just a fantasy caught in landslide no escape from reality reality reality reality reality"
+        r = mlp_tune.screen_score([(ref, hyp, "en")] * 2)
+        self.assertGreater(r["hit"], 0.8)
+        self.assertFalse(mlp_tune.wrong_lyrics(r))
+
+    def test_little_text_is_kept(self):
+        self.assertFalse(mlp_tune.wrong_lyrics(mlp_tune.screen_score([("la la", "oh", "en")])))
+
+    def test_clips_spread_over_the_song(self):
+        song = {"lines": [{"start": i * 30_000, "end": i * 30_000 + 4000, "text": f"line {i}", "trusted": True} for i in range(10)], "durationMs": 300_000, "covered": [[0, 300_000]], "songKey": "t"}
+        ws = mlp_tune.windows(song)
+        picked = mlp_tune.screen_windows(song)
+        self.assertEqual(len(picked), 3)
+        self.assertEqual([w["from"] for w in picked], [ws[0]["from"], ws[4]["from"], ws[9]["from"]])
