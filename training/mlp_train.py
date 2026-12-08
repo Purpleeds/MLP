@@ -182,6 +182,65 @@ def collapse_loops(text: str) -> str:
     return " ".join(out)
 
 
+# Whisper sometimes gets stuck repeating a word or a line until it runs out of tokens. A clip whose text
+# loops is decoded again (beam search, then sampling, like whisper.cpp's temperature fallback in the app);
+# whatever still repeats is cut down to two copies so one stuck clip can't swamp a song's score.
+LOOP_MIN_REPS = 4  # the same piece this many times in a row = a loop (real choruses rarely do 4+ in one clip)
+
+
+def _units(text: str, char: bool) -> list[str]:
+    return list(text) if char else text.split()
+
+
+def _run_at(u: list[str], i: int, max_n: int) -> tuple[int, int]:
+    """Longest repeat starting at i: (piece length, times in a row)."""
+    best = (0, 0)
+    for n in range(1, max_n + 1):
+        if i + n * LOOP_MIN_REPS > len(u):
+            break
+        piece = u[i : i + n]
+        if not "".join(piece).strip():
+            continue
+        reps = 1
+        while u[i + reps * n : i + (reps + 1) * n] == piece:
+            reps += 1
+        if reps >= LOOP_MIN_REPS and n * reps > best[0] * best[1]:
+            best = (n, reps)
+    return best
+
+
+def trim_loops(text: str, char: bool = False) -> str:
+    """Cut every piece repeated 4+ times in a row down to 2 copies (3 for a single word / character)."""
+    u = _units(text, char)
+    max_n = 30 if char else 12
+    out: list[str] = []
+    i = 0
+    while i < len(u):
+        n, reps = _run_at(u, i, max_n)
+        if n:
+            out += u[i : i + n * (3 if n == 1 else 2)]
+            i += n * reps
+        else:
+            out.append(u[i])
+            i += 1
+    return ("" if char else " ").join(out)
+
+
+def looped(text: str, char: bool = False) -> bool:
+    """A decoding loop: a piece repeated 4+ times covering 8+ units, or text that compresses too well
+    (Whisper's own test: gzip ratio > 2.4)."""
+    if not text:
+        return False
+    import zlib
+
+    b = text.encode("utf-8")
+    if len(b) >= 60 and len(b) / len(zlib.compress(b)) > 2.4:
+        return True
+    u = _units(text, char)
+    max_n = 30 if char else 12
+    return any(n * reps >= 8 for n, reps in (_run_at(u, i, max_n) for i in range(len(u))) if n)
+
+
 def norm_units(text: str, char: bool) -> list[str]:
     import unicodedata
 

@@ -438,6 +438,7 @@ class Env(base.Env):
         # loss scaler (T4 / P100 / V100, e.g. Kaggle and Colab), with the weights kept in fp32.
         self.amp = (torch.bfloat16 if bf16_native(torch) else torch.float16) if device == "cuda" else None
         self.model_id = model_id
+        self.loops = {"looped": 0, "fixed": 0}
         emit("stage", stage="load", detail=f"Loading {model_id} (downloaded once)…")
         self.proc = WhisperProcessor.from_pretrained(model_id)
         self.tok = self.proc.tokenizer
@@ -460,12 +461,36 @@ class Env(base.Env):
         f = self.proc.feature_extractor(audio, sampling_rate=SR, return_tensors="pt").input_features
         return f.to(self.dev, dtype=self.dtype)
 
+    # A clip whose text loops is decoded again: beam search, then sampling (whisper.cpp's fallback in the app).
+    redo_loops = True
+    LOOP_RETRIES = ({"num_beams": 5}, {"do_sample": True, "temperature": 0.6, "top_k": 0})
+
+    def _decode(self, feats, lang: str, **kw) -> list[str]:
+        torch = self.torch
+        with torch.no_grad(), self.autocast():
+            out = self.model.generate(input_features=feats, language=lang, task="transcribe", max_new_tokens=220, use_cache=True, **({"num_beams": 1} | kw))
+        return [t.strip() for t in self.tok.batch_decode(out, skip_special_tokens=True)]
+
     def generate(self, audios: list, lang: str) -> list[str]:
         torch = self.torch
         feats = torch.cat([self.features(a) for a in audios])
-        with torch.no_grad(), self.autocast():
-            out = self.model.generate(input_features=feats, language=lang, task="transcribe", num_beams=1, max_new_tokens=220, use_cache=True)
-        return [t.strip() for t in self.tok.batch_decode(out, skip_special_tokens=True)]
+        hyps = self._decode(feats, lang)
+        char = lang in base.CJK
+        if self.redo_loops:
+            bad = [i for i, h in enumerate(hyps) if base.looped(h, char)]
+            self.loops["looped"] += len(bad)
+            for kw in self.LOOP_RETRIES:
+                if not bad:
+                    break
+                still = []
+                for i, h in zip(bad, self._decode(feats[bad], lang, **kw)):
+                    if base.looped(h, char):
+                        still.append(i)
+                    else:
+                        hyps[i] = h
+                        self.loops["fixed"] += 1
+                bad = still
+        return [base.trim_loops(h, char) for h in hyps]
 
     def loss(self, feats, labels, per_clip: bool = False):
         """Cross-entropy computed in float32 (fp16 / bf16 logits overflow or lose precision).
@@ -725,16 +750,31 @@ def current_models(data: Path) -> list[dict]:
     return out
 
 
-def comparable(cur: dict, model: str, test_songs: int, base_error: float | None) -> bool:
-    """Same base model measured on the same test songs (same count and the same original-model error)."""
+# How clips are decoded for scoring. 1 = greedy only; 2 = looping clips decoded again + loops cut down.
+# Scores from another version aren't comparable as they are.
+EVAL_VERSION = 2
+
+
+def comparable(cur: dict, model: str, test_songs: int, base_error: float | None, version: int = EVAL_VERSION) -> bool:
+    """Same base model measured on the same test songs (same count and the same original-model error),
+    decoded the same way."""
     return (
-        cur.get("base") == model
+        cur.get("evalVersion", 1) == version
+        and cur.get("base") == model
         and cur.get("heldOutSongs") == test_songs
         and cur.get("tunedError") is not None
         and base_error is not None
         and cur.get("baseError") is not None
         and abs(cur["baseError"] - base_error) < 2e-3
     )
+
+
+def scaled_current(currents: list[dict], model: str, test_songs: int, base_error: float | None, version: int = EVAL_VERSION) -> float | None:
+    """A model in use scored on the same test songs but decoded another way: its error relative to the
+    original then, applied to the original's error now."""
+    old = [c for c in currents if c.get("evalVersion", 1) != version and comparable(c, model, test_songs, c.get("baseError"), c.get("evalVersion", 1))]
+    vals = [base_error * c["tunedError"] / c["baseError"] for c in old if c["baseError"]]
+    return min(vals) if vals and base_error is not None else None
 
 
 def load_adapter(data: Path, cur: dict) -> dict | None:
@@ -803,6 +843,7 @@ def run(args) -> int:
     accum = max(1, round((args.clips_per_update or 8) / bs))
 
     env = Env(data, args.model, device, dtype)
+    env.redo_loops = args.redo_loops
     torch = env.torch
     clips = Clips(args.vocals)
     if args.vocals != "off":
@@ -883,6 +924,7 @@ def run(args) -> int:
             "varyLoudness": args.vary_loudness,
             "vocals": args.vocals,
             "augment": args.augment,
+            "redoLoops": args.redo_loops,
             "loraPart": args.lora_part,
             "startFrom": args.start_from,
             "screen": args.screen,
@@ -902,9 +944,11 @@ def run(args) -> int:
 
     def measure(ws):
         t = time.time()
+        env.loops = {"looped": 0, "fixed": 0}
         r = evaluate_songs(env, ws, by_id, clips, langs, batch=max(1, bs * 2))
         env.free()
         r["seconds"] = round(time.time() - t, 1)
+        r["loops"] = dict(env.loops)
         return r
 
     emit("stage", stage="base-eval", detail=f"Measuring the original model on {len(test_w)} test clips and {len(chk_w)} check clips…")
@@ -1116,10 +1160,17 @@ def run(args) -> int:
     # The model in use now must be beaten too, not just the original: from its saved score when it was
     # measured on the same test songs, else by measuring its saved adapter on them now.
     currents = current_models(data) if not args.smoke else []
-    rivals = [c for c in currents if comparable(c, args.model, len(test_s), orig["error"])]
+    ev = EVAL_VERSION if args.redo_loops else 1
+    rivals = [c for c in currents if comparable(c, args.model, len(test_s), orig["error"], ev)]
     current_err = min((c["tunedError"] for c in rivals), default=None)
     if current_err is None and currents and better:
         current_err = measure_current(env, currents, data, test_w, measure, snapshot)
+    if current_err is None and better:
+        # Scored with an older decoding on the same test songs and no adapter to measure again: scale its
+        # gain over the original onto today's original score.
+        current_err = scaled_current(currents, args.model, len(test_s), orig["error"], ev)
+        if current_err is not None:
+            log(f"the model in use was scored with an older decoding; scaled to today's original score it counts as {current_err:.1%}")
     beats_current = current_err is None or (tuned["error"] is not None and tuned["error"] < current_err)
     adopt = better and beats_current and trustworthy and same_base and not args.smoke
     result = {
@@ -1144,6 +1195,8 @@ def run(args) -> int:
         "metric": orig["metric"],
         "baseError": orig["error"],
         "tunedError": tuned["error"],
+        "evalVersion": ev,
+        "loops": {"original": orig.get("loops"), "tuned": tuned.get("loops")},
         "better": better,
         "currentError": current_err,
         "beatsCurrent": beats_current,
@@ -1167,7 +1220,7 @@ def run(args) -> int:
                 models.mkdir(parents=True, exist_ok=True)
                 dest = models / f"mine-{stamp}{model_file.suffix}"
                 shutil.copy(model_file, dest)
-                current = {k: result[k] for k in ("at", "base", "songs", "trainSongs", "heldOutSongs", "metric", "baseError", "tunedError")}
+                current = {k: result[k] for k in ("at", "base", "songs", "trainSongs", "heldOutSongs", "metric", "baseError", "tunedError", "evalVersion")}
                 # The app (Windows) resolves the model next to current.json, so a folder copied from a Mac works.
                 current.update({"path": str(dest), "file": dest.name, "adopted": True, "bytes": dest.stat().st_size, "sha256": sha256_file(dest)})
                 # the LoRA weights too, so a later run can start from this model (--start-from current)
@@ -1489,6 +1542,7 @@ def main() -> int:
     r.add_argument("--test-share", type=int, default=20, help="%% of new songs kept as test songs (songs already sorted stay)")
     r.add_argument("--vary-loudness", action=argparse.BooleanOptionalAction, default=True, help="random gain −6…+3 dB per clip")
     r.add_argument("--vocals", default="off", choices=["off", "only", "both"], help="train / measure on the isolated singing (songs/*/vocals.wav from vocals.py): both = training clips at random vocals or mix, measured on vocals")
+    r.add_argument("--redo-loops", action=argparse.BooleanOptionalAction, default=True, help="decode clips that loop again (beam search, then sampling) and cut leftover repeats when scoring")
     r.add_argument("--augment", action=argparse.BooleanOptionalAction, default=True, help="vary training clips: speed ±7 %%, room echo, background hiss")
     r.add_argument("--lora-part", default="both", choices=["both", "encoder", "decoder"], help="where the adapter goes: encoder = only the part that hears the voice")
     r.add_argument("--start-from", default="original", choices=["original", "current"], help="current: continue from the adopted model's saved adapter (models/current.json here or on Hugging Face)")

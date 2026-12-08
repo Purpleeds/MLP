@@ -10,7 +10,7 @@ import { trackKey, type NowPlaying } from "../playback/clock";
 import type { LyricLine, Lyrics } from "../lyrics/model";
 import { songKey, songs } from "../lyrics/service";
 import { removeTiming, type SongId } from "./timingFiles";
-import { detectedLanguage, downloadInfo, filterSegments, missingWhisper, nextChunk, segmentsFrom, segmentsToLines, settle, sizeText, type AssetInfo, type WhisperJson } from "./transcribe";
+import { detectedLanguage, downloadInfo, filterSegments, lessLooped, loopCount, missingWhisper, nextChunk, segmentsFrom, segmentsToLines, settle, sizeText, type AssetInfo, type WhisperJson } from "./transcribe";
 import { addHandFixes, canSkip, handFixes, lockedShare, MAX_PASSES, mergePasses, settled, type AiLine, type AiPass, type HandFix } from "./passes";
 import { installTrained, tunedModelFor } from "./training";
 import { aiStatus, downloadAssets } from "./setup";
@@ -236,21 +236,31 @@ async function tick() {
     // Context: the line just before this chunk (from any play), once the language is known.
     const last = [...data.lines].reverse().find((l) => l.start < chunk.from);
     const tuned = s.ai.useTuned ? await tunedModelFor(s) : null;
-    const json = await platform.invoke<WhisperJson & { runtime?: string; source?: "vocals" | "mix"; tookMs?: number; tuned?: boolean }>("ai_transcribe", {
-      req: {
-        key: c.cap,
-        fromMs: chunk.from,
-        toMs: chunk.to,
-        vocals,
-        language: data.lang,
-        prompt: data.lang && last ? last.text.slice(-120) : null,
-        model: s.ai.whisperModel,
-        runtime: s.ai.whisperRuntime,
-        tunedModel: tuned,
-      },
-    });
+    type Out = WhisperJson & { runtime?: string; source?: "vocals" | "mix"; tookMs?: number; tuned?: boolean };
+    const req = {
+      key: c.cap,
+      fromMs: chunk.from,
+      toMs: chunk.to,
+      vocals,
+      language: data.lang,
+      prompt: data.lang && last ? last.text.slice(-120) : null,
+      model: s.ai.whisperModel,
+      runtime: s.ai.whisperRuntime,
+      tunedModel: tuned,
+    };
+    let json = await platform.invoke<Out>("ai_transcribe", { req });
     if (my !== gen || !json || !data) return;
     firstGpu = false;
+    // Stuck repeating a line: decode the chunk again, warmer and without the previous line as a prompt
+    // (a prompt can lead Whisper into repeating it), and keep whichever try loops less.
+    const loops = loopCount(segmentsFrom(json, chunk.from));
+    if (loops) {
+      const redo = await platform.invoke<Out>("ai_transcribe", { req: { ...req, prompt: null, retry: true } }).catch(() => undefined);
+      if (my !== gen || !data) return;
+      const pick = redo ? lessLooped(segmentsFrom(json, chunk.from), segmentsFrom(redo, chunk.from)) : "first";
+      platform.log(`[ai-lyrics] ${loops} looping segment(s) at ${(chunk.from / 1000).toFixed(0)} s → redone, kept the ${pick} try`);
+      if (redo && pick === "redo") json = { ...redo, tookMs: (json.tookMs ?? 0) + (redo.tookMs ?? 0) };
+    }
     const segs = filterSegments(segmentsFrom(json, chunk.from));
     const { kept, doneTo } = settle(segs, chunk);
     if (chunk.to >= end - 50) flushedAt = end;

@@ -111,3 +111,43 @@ class Augment(unittest.TestCase):
                 self.assertTrue(np.isfinite(b).all())
                 if not sped:
                     self.assertEqual(len(b), len(a))
+
+
+class Loops(unittest.TestCase):
+    def test_word_loop_is_caught_and_cut(self):
+        import mlp_train as base
+
+        t = "I'm gonna " + "dance all night " * 12
+        self.assertTrue(base.looped(t))
+        self.assertEqual(base.trim_loops(t), "I'm gonna dance all night dance all night")
+
+    def test_cjk_loop_is_caught_and_cut(self):
+        import mlp_train as base
+
+        t = "夜空に" + "誰か誰か" * 8
+        self.assertTrue(base.looped(t, char=True))
+        self.assertEqual(base.trim_loops(t, char=True), "夜空に誰か誰か")
+        self.assertEqual(base.trim_loops("ああああああ", char=True), "あああ")
+
+    def test_real_lyrics_stay(self):
+        import mlp_train as base
+
+        for t, char in (("Is this the real life? Is this just fantasy? Caught in a landslide", False),
+                        ("la la la what a day", False),
+                        ("夜空に光る紙の星を見上げて 君の声が聞こえた", True)):
+            self.assertFalse(base.looped(t, char))
+            self.assertEqual(base.trim_loops(t, char), " ".join(t.split()) if not char else t)
+
+
+class EvalVersion(unittest.TestCase):
+    def test_old_scores_are_not_compared_as_they_are(self):
+        cur = {"base": "m", "heldOutSongs": 56, "tunedError": 0.357, "baseError": 0.371}
+        self.assertFalse(mlp_tune.comparable(cur, "m", 56, 0.371))
+        self.assertTrue(mlp_tune.comparable(cur, "m", 56, 0.371, version=1))
+        self.assertTrue(mlp_tune.comparable({**cur, "evalVersion": 2}, "m", 56, 0.371))
+
+    def test_old_score_is_scaled(self):
+        cur = {"base": "m", "heldOutSongs": 56, "tunedError": 0.357, "baseError": 0.371}
+        self.assertAlmostEqual(mlp_tune.scaled_current([cur], "m", 56, 0.33), 0.33 * 0.357 / 0.371)
+        self.assertIsNone(mlp_tune.scaled_current([cur], "m", 50, 0.33))
+        self.assertIsNone(mlp_tune.scaled_current([{**cur, "evalVersion": 2}], "m", 56, 0.33))

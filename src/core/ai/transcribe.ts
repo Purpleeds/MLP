@@ -95,6 +95,80 @@ export function isLoop(text: string): boolean {
   return false;
 }
 
+const LOOP_REPS = 4; // the same piece this many times in a row = Whisper stuck repeating
+
+/** Longest repeat starting at i: piece length and times in a row (0, 0 = none). */
+function runAt(u: string[], i: number, maxN: number): [number, number] {
+  let best: [number, number] = [0, 0];
+  for (let n = 1; n <= maxN && i + n * LOOP_REPS <= u.length; n++) {
+    if (!u.slice(i, i + n).join("")) continue;
+    let reps = 1;
+    while (reps * n + n + i <= u.length && u.slice(i + reps * n, i + reps * n + n).every((x, k) => x === u[i + k])) reps++;
+    if (reps >= LOOP_REPS && n * reps > best[0] * best[1]) best = [n, reps];
+  }
+  return best;
+}
+
+/** Indexes of the units to keep: every piece repeated 4+ times in a row is cut to 2 copies (3 for one unit). */
+function keepIdx(u: string[], maxN: number): number[] {
+  const keep: number[] = [];
+  for (let i = 0; i < u.length; ) {
+    const [n, reps] = runAt(u, i, maxN);
+    if (n) {
+      for (let k = 0; k < n * (n === 1 ? 3 : 2); k++) keep.push(i + k);
+      i += n * reps;
+    } else keep.push(i++);
+  }
+  return keep;
+}
+
+const unitsOf = (text: string): string[] => (cjk(text) && !/\s/.test(text.trim()) ? [...letters(text)] : text.toLowerCase().split(/\s+/).map(letters).filter(Boolean));
+
+/** A repeat loop inside a segment ("I love you baby baby baby baby baby…", "誰か誰か誰か誰か…"). */
+export function hasRepeat(text: string): boolean {
+  const u = unitsOf(text);
+  const maxN = cjk(text) ? 30 : 12;
+  for (let i = 0; i < u.length; i++) {
+    const [n, reps] = runAt(u, i, maxN);
+    if (n && n * reps >= 8) return true;
+  }
+  return false;
+}
+
+/** Cut repeat loops in a segment down to 2 copies (its words and timing too). */
+export function trimRepeats(s: Seg): Seg {
+  if (s.words.length >= LOOP_REPS) {
+    const u = s.words.map((w) => letters(w.text).toLowerCase());
+    const idx = keepIdx(u, cjk(s.text) ? 30 : 12);
+    if (idx.length === u.length) return s;
+    const words = idx.map((k) => s.words[k]);
+    return { ...s, words, text: joinWords(words), end: Math.min(s.end, words[words.length - 1].end + 300) };
+  }
+  if (!hasRepeat(s.text)) return s;
+  const char = cjk(s.text) && !/\s/.test(s.text.trim());
+  const u = char ? [...s.text] : s.text.split(/\s+/);
+  const idx = keepIdx(char ? u : u.map((x) => letters(x).toLowerCase()), char ? 30 : 12);
+  return { ...s, text: idx.map((k) => u[k]).join(char ? "" : " ") };
+}
+
+/** How badly a chunk's raw Whisper output loops: segments that repeat inside, plus 3rd+ identical segments in a row. */
+export function loopCount(segs: Seg[]): number {
+  let n = 0;
+  segs.forEach((s, i) => {
+    const same = (x?: Seg) => x && letters(x.text).toLowerCase() === letters(s.text).toLowerCase() && letters(s.text).length > 0;
+    if (isLoop(s.text) || hasRepeat(s.text) || (same(segs[i - 1]) && same(segs[i - 2]))) n++;
+  });
+  return n;
+}
+
+/** Of a chunk's first try and its redo, the one that loops less; on a tie the one that keeps more lyrics. */
+export function lessLooped(a: Seg[], b: Seg[]): "first" | "redo" {
+  const la = loopCount(a), lb = loopCount(b);
+  if (la !== lb) return lb < la ? "redo" : "first";
+  const kept = (x: Seg[]) => filterSegments(x).reduce((t, s) => t + letters(s.text).length, 0);
+  return kept(b) > kept(a) ? "redo" : "first";
+}
+
 export function keepSegment(s: Seg): boolean {
   const len = letters(s.text).length;
   const dur = s.end - s.start;
@@ -108,7 +182,9 @@ export function keepSegment(s: Seg): boolean {
 /** Drop hallucinations; also a 3rd+ identical segment in a row (repeat loops, not real choruses). */
 export function filterSegments(segs: Seg[]): Seg[] {
   const out: Seg[] = [];
-  for (const s of segs) {
+  for (const raw of segs) {
+    if (isLoop(raw.text)) continue; // nothing but a loop
+    const s = trimRepeats(raw);
     if (!keepSegment(s)) continue;
     const n = out.length;
     const same = (x?: Seg) => x && letters(x.text).toLowerCase() === letters(s.text).toLowerCase();

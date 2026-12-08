@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { detectedLanguage, downloadInfo, filterSegments, isLoop, missingAligner, missingWhisper, nextChunk, segmentsFrom, segmentsToLines, settle, type AssetInfo, type Seg } from "./transcribe";
+import { detectedLanguage, downloadInfo, filterSegments, hasRepeat, isLoop, lessLooped, loopCount, trimRepeats, missingAligner, missingWhisper, nextChunk, segmentsFrom, segmentsToLines, settle, type AssetInfo, type Seg } from "./transcribe";
 
 const seg = (start: number, end: number, text: string, extra: Partial<Seg> = {}): Seg => ({ start, end, text, words: [], avgLogprob: -0.2, noSpeech: 0.01, ...extra });
 
@@ -35,6 +35,30 @@ describe("AI lyrics", () => {
     expect(out.map((s) => s.text)).toEqual(["I can see the city lights", "Hold me close", "Hold me close", "Shining like the morning"]);
     expect(isLoop("あああああああああああああああああ")).toBe(true);
     expect(isLoop("夜空に光る紙の星を見上げて")).toBe(false);
+  });
+
+  it("cuts a repeat loop inside a line down to two copies, words and timing too", () => {
+    const words = ["I", "love", "you", "baby", "baby", "baby", "baby", "baby", "baby", "baby"].map((t, i) => ({ text: " " + t, start: i * 300, end: i * 300 + 250, p: 0.9 }));
+    const s = trimRepeats(seg(0, 9000, words.map((w) => w.text).join(""), { words }));
+    expect(s.text).toBe("I love you baby baby baby");
+    expect(s.end).toBe(5 * 300 + 250 + 300);
+    const line = "you can't stop me now ".repeat(6).trim();
+    expect(hasRepeat(line)).toBe(true);
+    expect(trimRepeats(seg(0, 9000, "oh " + line)).text).toBe("oh you can't stop me now you can't stop me now");
+    expect(trimRepeats(seg(0, 9000, "夜空に" + "誰か誰か".repeat(6))).text).toBe("夜空に誰か誰か");
+    expect(hasRepeat("Is this the real life? Is this just fantasy?")).toBe(false);
+    expect(hasRepeat("夜空に光る紙の星を見上げて")).toBe(false);
+  });
+
+  it("redoes a looping chunk and keeps the try that loops less", () => {
+    const stuck = [seg(0, 3000, "Hold me close"), seg(3000, 30000, "dance dance dance dance dance dance dance dance dance")];
+    const ok = [seg(0, 3000, "Hold me close"), seg(3000, 6000, "Dance with me tonight")];
+    expect(loopCount(stuck)).toBe(1);
+    expect(loopCount(ok)).toBe(0);
+    expect(loopCount([seg(0, 1, "Go"), seg(1, 2, "Go"), seg(2, 3, "Go")])).toBe(1);
+    expect(lessLooped(stuck, ok)).toBe("redo");
+    expect(lessLooped(ok, stuck)).toBe("first");
+    expect(lessLooped(ok, [seg(0, 3000, "Hold me")])).toBe("first");
   });
 
   it("keeps sung lines whole; splits long ones at a pause or comma, never leaving a scrap", () => {

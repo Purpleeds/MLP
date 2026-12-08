@@ -123,7 +123,9 @@ for line in p.stdout:
         print(f"device {e['device']} ({e.get('gpu')}) · weights {e['dtype']} · mixed {e.get('amp')} · {e['batch']} clips × {e['accum']} per update")
         print(f"{len(e['trainSongs'])} training songs ({e['trainClips']} clips) · {len(e['checkSongs'])} check songs · {len(e['testSongs'])} test songs ({e['testClips']} clips)", flush=True)
     elif k == "measure":
-        print(f"  {e['which']} model on the test songs: {e.get('metric')} {fmt_err(e.get('error'))} ({e.get('seconds')} s)", flush=True)
+        lp = e.get("loops") or {}
+        lt = f" · {lp['looped']} clips got stuck repeating, {lp['fixed']} fixed by decoding again" if lp.get("looped") else ""
+        print(f"  {e['which']} model on the test songs: {e.get('metric')} {fmt_err(e.get('error'))} ({e.get('seconds')} s){lt}", flush=True)
     elif k == "progress" and (time.time() - last_progress > 120 or e["step"] == e["steps"]):
         last_progress = time.time()
         mem = f" · {e['memGB']:.1f} GB" if e.get("memGB") else ""
@@ -151,6 +153,8 @@ if result:
     (OUT / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
     print("\\n================ RESULT")
     print(f"original {fmt_err(result.get('baseError'))} → tuned {fmt_err(result.get('tunedError'))} ({result.get('metric')}) on {result.get('heldOutSongs')} test songs; stopped: {result.get('stopped')}")
+    if result.get("currentError") is not None:
+        print(f"model in use now: {fmt_err(result.get('currentError'))} on the same test songs")
     for s in result.get("testBySong", []):
         print(f"   {fmt_err(s.get('baseError'))} → {fmt_err(s.get('tunedError'))}   {s['song']}")
     if result.get("adopted"):

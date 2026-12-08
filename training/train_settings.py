@@ -52,6 +52,7 @@ OPTS: list[Opt] = [
         choices=[(4, "4"), (8, "8 (default)"), (16, "16"), (32, "32")], dest="clips_per_update"),
     Opt("passes", "Passes through the songs", AUTO, "int", "0 = auto (2–8, fewer when there's more data). Early stop and the time limit can end it sooner.", lo=0, hi=100, dest="max_epochs"),
     Opt("varyLoudness", "Vary loudness while training", True, "bool", "Plays each clip a bit louder or quieter so the model copes with any player volume.", dest="vary_loudness"),
+    Opt("redoLoops", "Redo clips that loop", True, "bool", "When the model gets stuck repeating a line, that clip is decoded again (like the app does) and leftover repeats are cut before scoring.", dest="redo_loops"),
     Opt("augment", "Vary the sound while training", True, "bool", "Plays clips a little faster or slower, with some room echo or hiss, so the model learns voices rather than these recordings.", dest="augment"),
     Opt("loraPart", "What the adapter changes", "both", "choice", "Encoder = only how it hears the voice (copies your lyrics less); decoder = only how it writes words.",
         choices=[("both", "both (default)"), ("encoder", "encoder: hearing"), ("decoder", "decoder: writing")], dest="lora_part"),

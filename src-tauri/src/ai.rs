@@ -611,13 +611,14 @@ pub async fn ensure_server_with(app: &AppHandle, runtime: &str, model_path: &Pat
 /// Transcribe 16 kHz mono f32 audio. Returns whisper-server's verbose JSON.
 /// `beam` > 1: beam search (fewer repeat loops and wrong words, ~2× the decoding time; used on the GPU).
 /// Whatever the decoder, a stuck window (repeats, unsure text) is decoded again at a higher temperature.
-pub async fn transcribe(port: u16, samples: &[f32], language: Option<&str>, prompt: Option<&str>, beam: u32) -> Result<serde_json::Value, String> {
+/// `temperature` > 0 starts there (a chunk redone because its text looped).
+pub async fn transcribe(port: u16, samples: &[f32], language: Option<&str>, prompt: Option<&str>, beam: u32, temperature: f32) -> Result<serde_json::Value, String> {
     let wav = wav_bytes(samples, 16_000);
     let part = reqwest::multipart::Part::bytes(wav).file_name("audio.wav").mime_str("audio/wav").map_err(|e| e.to_string())?;
     let mut form = reqwest::multipart::Form::new()
         .part("file", part)
         .text("response_format", "verbose_json")
-        .text("temperature", "0.0")
+        .text("temperature", format!("{temperature:.1}"))
         .text("temperature_inc", "0.2");
     if beam > 1 {
         form = form.text("beam_size", beam.to_string());
@@ -661,6 +662,9 @@ pub struct TranscribeRequest {
     /// model trained on this PC ("Train on my songs"); `model` stays the fallback
     #[serde(default)]
     pub tuned_model: Option<String>,
+    /// the first try looped: decode again warmer (and the caller drops the prompt)
+    #[serde(default)]
+    pub retry: bool,
 }
 
 static TUNED_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -729,7 +733,7 @@ pub async fn ai_transcribe(app: AppHandle, req: TranscribeRequest) -> Result<ser
         Err(e) => return Err(e),
     };
     let beam = if runtime == "whisper-cuda" { 5 } else { 1 }; // the CPU engine stays greedy to keep up with the song
-    let mut json = transcribe(port, &audio, req.language.as_deref(), req.prompt.as_deref(), beam).await?;
+    let mut json = transcribe(port, &audio, req.language.as_deref(), req.prompt.as_deref(), beam, if req.retry { 0.4 } else { 0.0 }).await?;
     json["runtime"] = runtime.into();
     json["source"] = source.into();
     json["tookMs"] = (t0.elapsed().as_millis() as u64).into();
@@ -793,7 +797,7 @@ pub async fn ai_spike(app: AppHandle, wav: String, runtime: String, model: Strin
     let port = ensure_server(&app, &runtime, &model).await?;
     let load = t0.elapsed();
     let t1 = Instant::now();
-    let json = transcribe(port, &audio, language.as_deref(), None, 1).await?;
+    let json = transcribe(port, &audio, language.as_deref(), None, 1, 0.0).await?;
     let infer = t1.elapsed();
     let text = json.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
     Ok(format!(

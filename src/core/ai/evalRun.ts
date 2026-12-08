@@ -11,7 +11,7 @@ import { romanizeLyrics } from "../romanize";
 import { anchorsOf, dropOutliers, fitMap, IDENTITY, nextWindow, syncLines, toFix, type LineFix, type WordTime } from "./autosync";
 import { ALIGN_ROMAN } from "./engine";
 import { errorRate, perturb, timingErrors } from "./evaluate";
-import { filterSegments, nextChunk, segmentsFrom, settle, type WhisperJson } from "./transcribe";
+import { filterSegments, lessLooped, loopCount, nextChunk, segmentsFrom, settle, type WhisperJson } from "./transcribe";
 
 export interface EvalReport {
   song: string;
@@ -93,9 +93,13 @@ export async function evaluateSong(np: NowPlaying, progress: (msg: string) => vo
       const c = nextChunk(doneTo, textRanges, true, dur);
       if (!c) break;
       progress(`Writing lyrics ${Math.round(c.from / 1000)}–${Math.round(c.to / 1000)} s…`);
-      const json: WhisperJson | undefined = await platform.invoke<WhisperJson>("ai_transcribe", {
-        req: { key: cap, fromMs: c.from, toMs: c.to, vocals, language: lang, prompt: null, model: s.ai.whisperModel, runtime: s.ai.whisperRuntime },
-      });
+      const req = { key: cap, fromMs: c.from, toMs: c.to, vocals, language: lang, prompt: null, model: s.ai.whisperModel, runtime: s.ai.whisperRuntime };
+      let json: WhisperJson | undefined = await platform.invoke<WhisperJson>("ai_transcribe", { req });
+      if (json && loopCount(segmentsFrom(json, c.from))) {
+        // Same as AI lyrics: a chunk stuck repeating is decoded again, warmer.
+        const redo = await platform.invoke<WhisperJson>("ai_transcribe", { req: { ...req, retry: true } }).catch(() => undefined);
+        if (redo && lessLooped(segmentsFrom(json, c.from), segmentsFrom(redo, c.from)) === "redo") json = redo;
+      }
       const r = settle(filterSegments(segmentsFrom(json ?? {}, c.from)), { ...c, final: c.final || c.to >= end - 50 });
       out.push(...r.kept.map((x) => x.text));
       if (!lang) {
