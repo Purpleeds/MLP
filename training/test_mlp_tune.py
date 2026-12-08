@@ -93,3 +93,21 @@ class Screen(unittest.TestCase):
         picked = mlp_tune.screen_windows(song)
         self.assertEqual(len(picked), 3)
         self.assertEqual([w["from"] for w in picked], [ws[0]["from"], ws[4]["from"], ws[9]["from"]])
+
+
+class Augment(unittest.TestCase):
+    def test_clips_stay_usable(self):
+        import random
+
+        import numpy as np
+
+        rng = random.Random(1)
+        for secs in (5, 29.5):
+            a = (np.random.default_rng(0).standard_normal(int(secs * 16000)) * 0.1).astype(np.float32)
+            for _ in range(30):
+                b, sped = mlp_tune.augment(a, rng)
+                self.assertEqual(b.dtype, np.float32)
+                self.assertLessEqual(len(b), 30 * 16000 + 1)
+                self.assertTrue(np.isfinite(b).all())
+                if not sped:
+                    self.assertEqual(len(b), len(a))

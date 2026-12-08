@@ -32,8 +32,10 @@ MODEL_REPO = "Purpleed/mlp-whisper-tuned"   # where an adopted model goes (the a
 VOCALS = "both"       # "both": learn from the isolated singing and the full mix, measure on the singing (how the
                       # app writes AI lyrics); "only": singing only; "off": full mix only (like the Mac)
 SMOKE = False         # True: a 5-minute check of the whole pipeline (never adopted)
-# Gentler than mlp_tune's defaults: run 1 (5 passes, lr 5e-5, rank 16, 2 check songs) made a few songs loop
-EXTRA = ["--max-epochs", "2", "--lr", "2e-5", "--rank", "8", "--check-songs", "6"]  # more mlp_tune.py run flags
+# Gentler than mlp_tune's defaults: run 1 (5 passes, lr 5e-5, rank 16, 2 check songs) made a few songs loop, and
+# run 4 (lr 2e-5) was best after half a pass, so: lr 1e-5 and a check every 50 steps to catch the best point.
+# More flags: "--lora-part", "encoder" (only the hearing half) · "--no-augment" · "--start-from", "current" (+ "--new-songs-only")
+EXTRA = ["--max-epochs", "2", "--lr", "1e-5", "--rank", "8", "--check-songs", "6", "--check-every", "50"]  # more mlp_tune.py run flags
 BRANCH = "main"       # branch of github.com/Purpleeds/MLP to take the trainer from
 """)
 code("""
@@ -154,8 +156,10 @@ if result:
     if result.get("adopted"):
         print(f"ADOPTED and uploaded to https://huggingface.co/{MODEL_REPO}" if result.get("publishedModel") else f"Adopted, but the upload failed: {result.get('publishError')}")
     else:
-        why = "not better by the minimum gain" if not result.get("better") else ("too few test songs to judge" if not result.get("enoughToJudge") else "smoke test / other model")
-        print(f"Not adopted ({why}); the original model stays. Scores saved to {MODEL_REPO}/runs." if result.get("published") else f"Not adopted ({why}).")
+        why = ("not better than the original by the minimum gain" if not result.get("better") else
+               f"not better than the model in use now ({fmt_err(result.get('currentError'))})" if result.get("beatsCurrent") is False else
+               "too few test songs to judge" if not result.get("enoughToJudge") else "smoke test / other model")
+        print(f"Not adopted ({why}); the model in use stays. Scores saved to {MODEL_REPO}/runs." if result.get("published") else f"Not adopted ({why}).")
     if result.get("exportError"):
         print("Export error:", result["exportError"])
 else:

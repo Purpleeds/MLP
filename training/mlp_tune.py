@@ -661,6 +661,120 @@ def _on_term(signum, frame) -> None:  # noqa: ARG001
     STOP["asked"] = True
 
 
+# ---------------------------------------------------------------- audio variety while training
+# Each training clip may be played a little faster or slower (tape style: tempo and pitch together),
+# with a bit of room echo or background hiss, so the model learns voices rather than these recordings.
+def augment(a, rng: random.Random):
+    """Returns (audio, changed_speed). a: float32 numpy array at 16 kHz."""
+    import numpy as np
+
+    sped = False
+    if rng.random() < 0.4:
+        lo = max(0.93, len(a) / (30 * SR))  # never longer than Whisper's 30 s window
+        f = rng.uniform(lo, 1.07)
+        if abs(f - 1) > 0.01:
+            n = max(1, int(round(len(a) / f)))
+            a = np.interp(np.linspace(0, len(a) - 1, n), np.arange(len(a)), a).astype(np.float32)
+            sped = True
+    if rng.random() < 0.3:  # room echo: decaying noise as an impulse response
+        rt = rng.uniform(0.15, 0.6)
+        n = int(rt * SR)
+        ir = np.random.default_rng(rng.randrange(1 << 30)).standard_normal(n).astype(np.float32) * np.exp(-6.9 * np.arange(n) / n).astype(np.float32)
+        ir /= np.sqrt((ir**2).sum()) + 1e-9
+        size = 1 << int(np.ceil(np.log2(len(a) + n)))
+        wet = np.fft.irfft(np.fft.rfft(a, size) * np.fft.rfft(ir, size), size)[: len(a)].astype(np.float32)
+        mix = rng.uniform(0.1, 0.35)
+        a = ((1 - mix) * a + mix * wet).astype(np.float32)
+    if rng.random() < 0.3:  # background hiss, 20–40 dB below the clip
+        p = float((a**2).mean()) or 1e-8
+        snr = rng.uniform(20, 40)
+        a = (a + np.random.default_rng(rng.randrange(1 << 30)).standard_normal(len(a)).astype(np.float32) * np.sqrt(p / 10 ** (snr / 10))).astype(np.float32)
+    return a, sped
+
+
+LORA_PARTS = {"both": None, "encoder": "encoder", "decoder": "decoder"}
+
+
+def lora_targets(model, part: str, names: list[str]) -> list[str] | list:
+    """All matching layers (both), or only the encoder's (hears the voice) / the decoder's (writes the words)."""
+    if part == "both":
+        return names
+    return [n for n, _ in model.named_modules() if f".{part}." in f".{n}." and n.rsplit(".", 1)[-1] in names]
+
+
+# ---------------------------------------------------------------- the model in use now (to beat it, or to build on it)
+LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"]
+
+
+def current_models(data: Path) -> list[dict]:
+    """current.json here (models/) and in the Hugging Face repo of hf.json, whichever exist."""
+    out = []
+    p = data / "models" / "current.json"
+    with contextlib.suppress(ValueError, OSError):
+        if p.is_file():
+            out.append({**json.loads(p.read_text(encoding="utf-8")), "_where": "local"})
+    repo = hf_config(data).get("repo")
+    if repo:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            f = hf_hub_download(repo, "current.json", cache_dir=str(data / "hf-cache" / "current"), force_download=True)
+            out.append({**json.loads(Path(f).read_text(encoding="utf-8")), "_where": repo})
+        except Exception as e:  # no repo / no current model yet / offline
+            log(f"no current model on {repo} ({type(e).__name__})")
+    return out
+
+
+def comparable(cur: dict, model: str, test_songs: int, base_error: float | None) -> bool:
+    """Same base model measured on the same test songs (same count and the same original-model error)."""
+    return (
+        cur.get("base") == model
+        and cur.get("heldOutSongs") == test_songs
+        and cur.get("tunedError") is not None
+        and base_error is not None
+        and cur.get("baseError") is not None
+        and abs(cur["baseError"] - base_error) < 2e-3
+    )
+
+
+def load_adapter(data: Path, cur: dict) -> dict | None:
+    """The LoRA adapter saved with an adopted model ({rank, alpha, targets, base, trainSongs, state})."""
+    name = cur.get("adapter")
+    if not name:
+        return None
+    import torch
+
+    p = data / "models" / name
+    if not p.is_file() and cur.get("_where") not in (None, "local"):
+        from huggingface_hub import hf_hub_download
+
+        p = Path(hf_hub_download(cur["_where"], f"models/{name}", cache_dir=str(data / "hf-cache" / "current")))
+    return torch.load(p, map_location="cpu") if p.is_file() else None
+
+
+def measure_current(env, currents: list[dict], data: Path, test_w: list[dict], measure, snapshot) -> float | None:
+    """Swap the adopted model's adapter into the model, measure it on the test songs, swap ours back."""
+    for cur in currents:
+        try:
+            ad = load_adapter(data, cur)
+        except Exception:
+            ad = None
+        if not ad:
+            continue
+        mine = snapshot()
+        if set(ad["state"]) != set(mine) or any(ad["state"][k].shape != mine[k].shape for k in mine):
+            log(f"the adopted model's adapter ({cur.get('adapter')}) has another shape; it can't be measured here")
+            continue
+        env.model.load_state_dict(ad["state"], strict=False)
+        env.model.eval()
+        emit("stage", stage="eval-current", detail="Measuring the model in use now on the same test songs…")
+        r = measure(test_w)
+        env.model.load_state_dict(mine, strict=False)
+        emit("measure", which="current", set="test", **{k: v for k, v in r.items() if k != "examples"})
+        return r["error"]
+    return None
+
+
 # ---------------------------------------------------------------- run
 def run(args) -> int:
     t0 = time.time()
@@ -716,6 +830,26 @@ def run(args) -> int:
         train_s = [s for s in train_s if song_id(s) not in bad]
         test_s = [s for s in test_s if song_id(s) not in bad]
     train_s, chk_s = check_songs(train_s, args.check_songs)
+    start = None
+    if args.start_from == "current":
+        for cur in current_models(data):
+            with contextlib.suppress(Exception):
+                start = load_adapter(data, cur)
+            if start:
+                emit("log", message=f"starting from the adopted model's adapter ({cur.get('adapter')}, rank {start['rank']}, {len(start.get('trainSongs', []))} songs learned)")
+                break
+        if not start:
+            emit("log", message="no saved adapter of the adopted model was found, so this run starts from the original model")
+    if start and args.new_songs_only:
+        known = set(start.get("trainSongs", []))
+        new = [s for s in train_s if song_id(s) not in known]
+        old = sorted((s for s in train_s if song_id(s) in known), key=lambda s: base.stable_hash("refresh:" + song_id(s)))
+        keep = old[: max(3, len(new) // 3)]  # a few known songs, so it doesn't drift away from them
+        emit("log", message=f"top-up: {len(new)} new songs + {len(keep)} it already learned (of {len(old)})")
+        if not new:
+            emit("error", message="No new songs since the adopted model was trained, so there's nothing to top up.")
+            return 2
+        train_s = new + keep
     train_w = [w for s in train_s for w in windows(s)]
     test_w = [w for s in test_s for w in windows(s)]
     chk_w = [w for s in chk_s for w in windows(s)]
@@ -748,6 +882,10 @@ def run(args) -> int:
             "testSharePct": args.test_share,
             "varyLoudness": args.vary_loudness,
             "vocals": args.vocals,
+            "augment": args.augment,
+            "loraPart": args.lora_part,
+            "startFrom": args.start_from,
+            "screen": args.screen,
             "upload": args.upload,
         },
         settingsFile=str(train_settings.path_of(data)) if train_settings.path_of(data).is_file() else None,
@@ -782,8 +920,14 @@ def run(args) -> int:
     from peft import LoraConfig, get_peft_model
 
     env.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    lora = LoraConfig(r=args.rank, lora_alpha=args.rank * 2, lora_dropout=0.05, bias="none", target_modules=["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"])
+    rank = start["rank"] if start else args.rank
+    targets = start.get("targets", LORA_TARGETS) if start else lora_targets(env.model, args.lora_part, LORA_TARGETS)
+    lora = LoraConfig(r=rank, lora_alpha=start.get("alpha", rank * 2) if start else rank * 2, lora_dropout=0.05, bias="none", target_modules=targets)
     env.model = get_peft_model(env.model, lora)
+    if start:
+        missing = env.model.load_state_dict(start["state"], strict=False)
+        if missing.unexpected_keys:
+            emit("log", message=f"adapter: {len(missing.unexpected_keys)} weights didn't fit and were skipped")
     params = [p for p in env.model.parameters() if p.requires_grad]
     n_train = sum(p.numel() for p in params)
     steps_per_epoch = max(1, math.ceil(len(train_w) / (bs * accum)))
@@ -852,8 +996,12 @@ def run(args) -> int:
             for w in part:
                 a = clips.get(by_id[w["song"]], w["from"], w["to"], train=True)
                 gain = 10 ** (random.uniform(-6, 3) / 20) if args.vary_loudness else 1.0  # loudness differs between players / masters
+                sped = False
+                if args.augment:
+                    a, sped = augment(a, random)
                 feats.append(env.features(a * gain))
-                labels.append(env.labels(w, langs[w["song"]], w["timestamps"] and random.random() < 0.5))
+                # timestamps don't fit a clip played faster or slower
+                labels.append(env.labels(w, langs[w["song"]], w["timestamps"] and not sped and random.random() < 0.5))
             width = max(len(l) for l in labels)
             lab = torch.full((len(labels), width), -100, dtype=torch.long)
             for k, l in enumerate(labels):
@@ -965,7 +1113,15 @@ def run(args) -> int:
     better = orig["error"] is not None and tuned["error"] is not None and tuned["error"] < orig["error"] * (1 - args.min_gain / 100)
     trustworthy = len(test_s) >= base.MIN_HELD_SONGS and (orig["units"] or 0) >= base.MIN_HELD_UNITS
     same_base = args.model == base.BASE_MODEL  # the app compares against this model; others are experiments
-    adopt = better and trustworthy and same_base and not args.smoke
+    # The model in use now must be beaten too, not just the original: from its saved score when it was
+    # measured on the same test songs, else by measuring its saved adapter on them now.
+    currents = current_models(data) if not args.smoke else []
+    rivals = [c for c in currents if comparable(c, args.model, len(test_s), orig["error"])]
+    current_err = min((c["tunedError"] for c in rivals), default=None)
+    if current_err is None and currents and better:
+        current_err = measure_current(env, currents, data, test_w, measure, snapshot)
+    beats_current = current_err is None or (tuned["error"] is not None and tuned["error"] < current_err)
+    adopt = better and beats_current and trustworthy and same_base and not args.smoke
     result = {
         "at": datetime.now(timezone.utc).isoformat(),
         "smoke": bool(args.smoke),
@@ -989,6 +1145,9 @@ def run(args) -> int:
         "baseError": orig["error"],
         "tunedError": tuned["error"],
         "better": better,
+        "currentError": current_err,
+        "beatsCurrent": beats_current,
+        "startedFrom": "current" if start else "original",
         "enoughToJudge": trustworthy,
         "adopted": False,
         "minGainPct": args.min_gain,
@@ -1011,6 +1170,11 @@ def run(args) -> int:
                 current = {k: result[k] for k in ("at", "base", "songs", "trainSongs", "heldOutSongs", "metric", "baseError", "tunedError")}
                 # The app (Windows) resolves the model next to current.json, so a folder copied from a Mac works.
                 current.update({"path": str(dest), "file": dest.name, "adopted": True, "bytes": dest.stat().st_size, "sha256": sha256_file(dest)})
+                # the LoRA weights too, so a later run can start from this model (--start-from current)
+                learned = sorted(set(start.get("trainSongs", [])) | {song_id(s) for s in train_s}) if start else sorted(song_id(s) for s in train_s)
+                ad = models / f"mine-{stamp}.adapter.pt"
+                torch.save({"rank": rank, "alpha": lora.lora_alpha, "targets": list(lora.target_modules), "base": args.model, "trainSongs": learned, "state": best_state or snapshot()}, ad)
+                current["adapter"] = ad.name
                 tmp = models / "current.json.tmp"
                 tmp.write_text(json.dumps(current, ensure_ascii=False, indent=1), encoding="utf-8")
                 os.replace(tmp, models / "current.json")
@@ -1113,6 +1277,8 @@ def publish(data: Path, stamp: str, result: dict) -> dict:
         remote.setdefault("bytes", model.stat().st_size)
         remote.setdefault("sha256", sha256_file(model))
         ops.append(CommitOperationAdd(f"models/{model.name}", str(model)))
+        if cur.get("adapter") and (model.parent / cur["adapter"]).is_file():
+            ops.append(CommitOperationAdd(f"models/{cur['adapter']}", str(model.parent / cur["adapter"])))
         ops.append(CommitOperationAdd("current.json", json.dumps(remote, ensure_ascii=False, indent=1).encode("utf-8")))
         emit("stage", stage="upload", detail=f"Uploading the model to Hugging Face ({repo}, {model.stat().st_size / 1e9:.1f} GB)…")
     else:
@@ -1323,6 +1489,10 @@ def main() -> int:
     r.add_argument("--test-share", type=int, default=20, help="%% of new songs kept as test songs (songs already sorted stay)")
     r.add_argument("--vary-loudness", action=argparse.BooleanOptionalAction, default=True, help="random gain −6…+3 dB per clip")
     r.add_argument("--vocals", default="off", choices=["off", "only", "both"], help="train / measure on the isolated singing (songs/*/vocals.wav from vocals.py): both = training clips at random vocals or mix, measured on vocals")
+    r.add_argument("--augment", action=argparse.BooleanOptionalAction, default=True, help="vary training clips: speed ±7 %%, room echo, background hiss")
+    r.add_argument("--lora-part", default="both", choices=["both", "encoder", "decoder"], help="where the adapter goes: encoder = only the part that hears the voice")
+    r.add_argument("--start-from", default="original", choices=["original", "current"], help="current: continue from the adopted model's saved adapter (models/current.json here or on Hugging Face)")
+    r.add_argument("--new-songs-only", action="store_true", help="with --start-from current: train on the songs that model hasn't learned yet, plus a few it has")
     r.add_argument("--screen", action=argparse.BooleanOptionalAction, default=True, help="leave out songs whose lyrics don't fit the singing (the original model hears a few clips of each new song once; screen.json)")
     r.add_argument("--upload", action=argparse.BooleanOptionalAction, default=True, help="send the result to Hugging Face (when connected)")
     r.add_argument("--smoke", action="store_true", help="a few steps on a few clips, to check the pipeline (never adopted)")
