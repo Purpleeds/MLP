@@ -96,10 +96,27 @@ def fetch_model(dest: Path) -> Path:
     return dest
 
 
+# CUDA provider settings tried in order. Kaggle's T4 (ORT 1.2x + cuDNN 9.27) fails a 1-D Conv of this
+# model in cuDNN's frontend heuristics ("OP not supported by CUDNN Frontend") and ORT then quietly runs it
+# on the CPU at about real-time speed; laying 1-D convs out as NC1D or the default algo search avoids it.
+CUDA_TRIES = (
+    {"cudnn_conv1d_pad_to_nc1d": "1"},
+    {"cudnn_conv1d_pad_to_nc1d": "1", "cudnn_conv_algo_search": "DEFAULT"},
+    {"cudnn_conv_algo_search": "DEFAULT"},
+    {},
+)
+GPU_MAX_S = 3.0  # one 7.8 s segment; a T4 takes well under a second, a CPU about 8 s
+
+
+class NoGpu(RuntimeError):
+    pass
+
+
 class Separator:
     def __init__(self, model: Path, device: str = "auto"):
         import onnxruntime as ort
 
+        self.ort, self.model = ort, str(model)
         with_cuda = device in ("auto", "cuda") and "CUDAExecutionProvider" in ort.get_available_providers()
         if with_cuda and hasattr(ort, "preload_dlls"):
             try:  # use the CUDA / cuDNN libraries that come with PyTorch
@@ -108,14 +125,46 @@ class Separator:
                 ort.preload_dlls()
             except Exception:
                 pass
-        providers = (["CUDAExecutionProvider"] if with_cuda else []) + ["CPUExecutionProvider"]
-        opts = ort.SessionOptions()
-        opts.log_severity_level = 3
-        self.sess = ort.InferenceSession(str(model), sess_options=opts, providers=providers)
-        self.device = "GPU (CUDA)" if "CUDAExecutionProvider" in self.sess.get_providers() else "CPU"
+        self.sess, self.device = None, "CPU"
+        if with_cuda:
+            for opts in CUDA_TRIES:
+                why = self._try_cuda(opts)
+                if why is None:
+                    self.device = "GPU (CUDA" + (", " + ", ".join(f"{k}={v}" for k, v in opts.items()) if opts else "") + ")"
+                    break
+                emit("log", message=f"CUDA settings {opts or 'default'} didn't work: {why}")
+        if self.sess is None:
+            if device == "cuda":
+                raise NoGpu("vocal isolation can't run on this GPU (the CPU would take about real time per song)")
+            self._open(["CPUExecutionProvider"])
         inp = self.sess.get_inputs()[0]
         self.name = inp.name
         self.f16 = "float16" in inp.type
+
+    def _open(self, providers) -> None:
+        opts = self.ort.SessionOptions()
+        opts.log_severity_level = 4  # the cuDNN failures below are handled here; don't print pages of them
+        self.sess = self.ort.InferenceSession(self.model, sess_options=opts, providers=providers)
+        inp = self.sess.get_inputs()[0]
+        self.name, self.f16 = inp.name, "float16" in inp.type
+
+    def _try_cuda(self, cuda_opts: dict) -> str | None:
+        """Open a CUDA session and time a real segment; None when it runs on the GPU at GPU speed."""
+        try:
+            self._open([("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"])
+            if "CUDAExecutionProvider" not in self.sess.get_providers():
+                raise RuntimeError("ORT fell back to the CPU")
+            seg = np.zeros((2, SEGMENT), np.float32)
+            self.run_segment(seg)  # first run builds the cuDNN plans
+            t = time.time()
+            self.run_segment(seg)
+            took = time.time() - t
+            if "CUDAExecutionProvider" not in self.sess.get_providers() or took > GPU_MAX_S:
+                raise RuntimeError(f"a segment took {took:.1f} s (CPU speed)")
+            return None
+        except Exception as e:
+            self.sess = None
+            return f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"
 
     def run_segment(self, planar: np.ndarray) -> np.ndarray:
         x = planar.reshape(1, 2, SEGMENT).astype(np.float16 if self.f16 else np.float32)
@@ -167,11 +216,14 @@ def isolate_all(data: Path, device: str = "auto", model: Path | None = None) -> 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", required=True)
-    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
+    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"], help="cuda: GPU only, exit 2 instead of a slow CPU run")
     ap.add_argument("--model", help="path to the ONNX file (default: downloaded into <data>/trainer)")
     a = ap.parse_args()
     try:
         return isolate_all(Path(a.data).expanduser(), a.device, Path(a.model) if a.model else None)
+    except NoGpu as e:
+        emit("error", message=str(e))
+        return 2
     except Exception as e:
         emit("error", message=f"{type(e).__name__}: {e}")
         return 1

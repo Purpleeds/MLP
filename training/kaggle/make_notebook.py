@@ -88,8 +88,11 @@ code("""
 # ---- vocal isolation (the app's model, on the GPU); each song is done once and saved in the dataset
 if VOCALS != "off":
     sh(f"{sys.executable} -m pip install -q onnxruntime-gpu 2>&1 | tail -1 || true")
-    sh([sys.executable, "-u", str(SRC / "vocals.py"), "--data", str(DATA)])
-    if not SMOKE:
+    r = subprocess.run([sys.executable, "-u", str(SRC / "vocals.py"), "--data", str(DATA), "--device", "cuda"])
+    if r.returncode != 0:  # never isolate on the CPU here: about real time per song, hours of GPU quota
+        print(f"!! Vocal isolation failed (exit {r.returncode}); this run trains on the full mix only.")
+        VOCALS = "off"
+    if not SMOKE and any((DATA / "songs").glob("*/vocals.wav")):
         sh([sys.executable, str(SRC / "mlp_tune.py"), "push-vocals", "--data", str(DATA), "--repo", DATASET])
 """)
 code("""
