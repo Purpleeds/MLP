@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import json  # noqa: E402
 import tempfile  # noqa: E402
 
+import mlp_tune  # noqa: E402
 from mlp_tune import merge_shared, parse_lrc, parse_subtitles, strip_ids  # noqa: E402
 
 
@@ -50,6 +51,19 @@ class SharedSplit(unittest.TestCase):
             merge_shared(here, there)
             self.assertEqual(json.loads((here / "split.json").read_text()), {"heldOut": ["a", "c"], "train": ["b", "d"]})
             self.assertEqual(json.loads((here / "langs.json").read_text()), {"a": "ja", "d": "ko"})
+
+
+class DuplicateSongs(unittest.TestCase):
+    def test_same_title_and_length_is_a_duplicate(self):
+        known = [(mlp_tune.norm_title("Gurenge"), 238_000, "Gurenge [13a62d28]")]
+        self.assertEqual(mlp_tune.same_song(known, "Gurenge [TqyfmFaZlqw]", 241_000), "Gurenge [13a62d28]")
+        self.assertEqual(mlp_tune.same_song(known, "GURENGE (Official Video)", 236_000), "Gurenge [13a62d28]")
+
+    def test_other_length_or_title_is_not(self):
+        known = [(mlp_tune.norm_title("Gurenge"), 238_000, "Gurenge [13a62d28]")]
+        self.assertIsNone(mlp_tune.same_song(known, "Gurenge", 260_000))  # e.g. a longer live version
+        self.assertIsNone(mlp_tune.same_song(known, "Homura", 238_000))
+        self.assertIsNone(mlp_tune.same_song(known, "", 238_000))
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ import re
 import shutil
 import sys
 import time
+import unicodedata
 import wave
 from datetime import datetime, timezone
 from pathlib import Path
@@ -251,6 +252,32 @@ def remove_file(p: Path) -> str:
     return "deleted"
 
 
+def norm_title(title: str) -> str:
+    """Case, accents, punctuation, spaces and bracketed extras ("(Official Video)", "[MV]") ignored."""
+    t = unicodedata.normalize("NFKC", strip_ids(title or "")).casefold()
+    t = re.sub(r"\s*[(\[【（][^)\]】）]*[)\]】）]", "", t)
+    return "".join(ch for ch in unicodedata.normalize("NFKD", t) if ch.isalnum())
+
+
+def known_songs(data: Path) -> list[tuple[str, int, str]]:
+    out = []
+    for f in (data / "songs").glob("*/song.json"):
+        try:
+            m = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        out.append((norm_title(m.get("title", "")), int(m.get("durationMs") or 0), f.parent.name))
+    return out
+
+
+def same_song(known: list[tuple[str, int, str]], title: str, dur_ms: int, tol_ms: int = 5000) -> str | None:
+    """Folder name of a song already in the set with the same title and about the same length."""
+    t = norm_title(title)
+    if not t:
+        return None
+    return next((name for kt, kd, name in known if kt == t and abs(kd - dur_ms) <= tol_ms), None)
+
+
 def add_songs(data: Path, src: Path, move_done: bool = False, lookup: bool = True, remove_missing: bool = False) -> dict:
     """Each audio file becomes songs/<title - artist [file]>/ with its lyrics: a same-named .lrc / .srt / .vtt
     next to it, else (lookup) synced lyrics from LRCLIB, saved next to it as <name>.lrc.
@@ -272,6 +299,7 @@ def add_songs(data: Path, src: Path, move_done: bool = False, lookup: bool = Tru
                 why += f" (couldn't remove it: {e})"
         skipped.append(f"{audio_p.name}: {why}")
 
+    known = known_songs(data)  # [(normalised title, duration ms, folder)] of songs already in the set
     done_dir = src / "added"
     files = sorted(p for p in src.rglob("*") if p.suffix.lower() in AUDIO_EXT and not p.name.startswith(".") and done_dir not in p.parents)
     for i, audio_p in enumerate(files):
@@ -293,6 +321,10 @@ def add_songs(data: Path, src: Path, move_done: bool = False, lookup: bool = Tru
         artist, title = (stem.split(" - ", 1) + [""])[:2] if " - " in stem else ("", stem)
         title = strip_ids(tags.get("title") or title or stem)
         artist = strip_ids(tags.get("artist") or artist) if (tags.get("artist") or artist) else ""
+        twin = same_song(known, title, dur)
+        if twin:  # a second copy would put one song in both the training and the test songs
+            skip(audio_p, f"already in the training set as “{twin}”", lrc_p, keep=True)
+            continue
         lines = read_lyrics(lrc_p, dur) if lrc_p else []
         given = lrc_p  # an unreadable lyrics file is moved / removed with the song too
         if len(lines) < 4 and lookup:
@@ -336,6 +368,7 @@ def add_songs(data: Path, src: Path, move_done: bool = False, lookup: bool = Tru
         }
         (folder / "song.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
         added.append(folder.name)
+        known.append((norm_title(title), dur, folder.name))
         if move_done:
             done_dir.mkdir(exist_ok=True)
             for p in {audio_p, lrc_p, given} - {None}:
