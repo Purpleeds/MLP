@@ -802,6 +802,15 @@ def screen_here(data: Path, src: Path | None, device: str = "auto", remove: bool
     results go into screen.json, so Kaggle doesn't check these songs again."""
     songs = base.load_songs(data)
     p = data / "screen.json"
+    with contextlib.suppress(Exception):  # songs Kaggle already checked aren't checked again here
+        import tempfile
+
+        from huggingface_hub import HfApi, hf_hub_download
+
+        repo = data_repo(data, HfApi(), None)
+        with tempfile.TemporaryDirectory() as tmp:
+            hf_hub_download(repo, "screen.json", repo_type="dataset", local_dir=tmp)
+            merge_shared(data, Path(tmp))
     done = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
     todo = [s for s in songs if song_id(s) not in done]
     if not todo:

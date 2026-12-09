@@ -14,7 +14,7 @@
 #   bash train.sh upload     send the last run (and its model, if adopted) to Hugging Face again
 #   bash train.sh kaggle     send the songs to your private Hugging Face dataset for the Kaggle notebook (training/kaggle)
 #   bash train.sh prep DIR   tidy new downloads in DIR: "Artist - Title" names + lyrics from LRCLIB (none → Trash),
-#                            add them, check on this Mac that the lyrics fit the singing (no → Trash), upload for Kaggle
+#                            add them, check on this Mac that the lyrics fit the singing (no → Trash); no upload
 #
 # Songs: ~/MLP training/songs (copied from the PC's training folder), or audio files dropped into
 # ~/MLP training/add (lyrics: a same-named .lrc / .srt / .vtt, else synced lyrics are looked up on LRCLIB). Set MLP_TRAINING_DIR to use another folder.
@@ -236,16 +236,14 @@ for l in sys.stdin:
     REC="$DIR/abcd results.txt"
     printf '\n==== %s\n' "$(date '+%Y-%m-%d %H:%M')" >> "$REC"
     export PYTORCH_ENABLE_MPS_FALLBACK=1 HF_HOME="$DATA/hf-cache" HF_HUB_DISABLE_TELEMETRY=1
-    say "1/4  Fixing names and finding synced lyrics on LRCLIB (songs with none go to the Trash)…"
+    say "1/3  Fixing names and finding synced lyrics on LRCLIB (songs with none go to the Trash)…"
     "$PY" "$SRC/mlp_tune.py" fix-names --dir "$DIR" | "$PY" "$HERE/show_prep.py" "$REC"
-    say "2/4  Adding them to the training songs…"
+    say "2/3  Adding them to the training songs…"
     "$PY" "$SRC/mlp_tune.py" add --data "$DATA" --from "$DIR" --no-lookup | "$PY" "$HERE/show_prep.py" "$REC"
-    say "3/4  Checking on this Mac that each song's lyrics fit the singing (Whisper; wrong ones go to the Trash)…"
+    say "3/3  Checking on this Mac that each song's lyrics fit the singing (Whisper; wrong ones go to the Trash)…"
     caffeinate -i "$PY" "$SRC/mlp_tune.py" screen --data "$DATA" --from "$DIR" | "$PY" "$HERE/show_prep.py" "$REC"
-    say "4/4  Uploading the new songs to your private Hugging Face dataset for Kaggle…"
-    hf_connect
-    "$PY" "$SRC/mlp_tune.py" push-data --data "$DATA" | "$PY" "$HERE/show_prep.py" "$REC"
     say "Done. What happened to each song is in: $REC"
+    echo "Nothing was uploaded. Send the songs for Kaggle when you want with: bash \"$HERE/train.sh\" kaggle"
     ;;
   test) shift; setup; start 1 --smoke "$@" ;;
   [0-9]*) shift; setup; start "$cmd" "$@" ;;
