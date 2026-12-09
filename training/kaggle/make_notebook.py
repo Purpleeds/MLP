@@ -32,6 +32,8 @@ MODEL_REPO = "Purpleed/mlp-whisper-tuned"   # where an adopted model goes (the a
 VOCALS = "both"       # "both": learn from the isolated singing and the full mix, measure on the singing (how the
                       # app writes AI lyrics); "only": singing only; "off": full mix only (like the Mac)
 SMOKE = False         # True: a 5-minute check of the whole pipeline (never adopted)
+TOP_UP = True         # True: continue from the model in use and learn mostly the songs it hasn't heard yet
+                      # (plus a few it knows); False: a fresh run on every song
 # Gentler than mlp_tune's defaults: run 1 (5 passes, lr 5e-5, rank 16, 2 check songs) made a few songs loop, and
 # run 4 (lr 2e-5) was best after half a pass, so: lr 1e-5 and a check every 50 steps to catch the best point.
 # More flags: "--lora-part", "encoder" (only the hearing half) · "--no-augment" · "--start-from", "current" (+ "--new-songs-only")
@@ -104,7 +106,7 @@ def fmt_err(v): return "—" if v is None else f"{v:.1%}"
 def hms(s): s = int(s or 0); return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 cmd = [sys.executable, "-u", str(SRC / "mlp_tune.py"), "run", "--data", str(DATA), "--device", "cuda",
-       "--max-hours", str(1 if SMOKE else HOURS), "--vocals", VOCALS] +(["--quantize", str(q)] if q.is_file() else []) + (["--smoke"] if SMOKE else []) + list(EXTRA)
+       "--max-hours", str(1 if SMOKE else HOURS), "--vocals", VOCALS] +(["--quantize", str(q)] if q.is_file() else []) + (["--smoke"] if SMOKE else []) + (["--start-from", "current", "--new-songs-only"] if TOP_UP else []) + list(EXTRA)
 print("$", " ".join(cmd), flush=True)
 log = open(OUT / "latest.log", "w", encoding="utf-8")
 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1)
