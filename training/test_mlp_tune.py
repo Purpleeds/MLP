@@ -151,3 +151,43 @@ class EvalVersion(unittest.TestCase):
         self.assertAlmostEqual(mlp_tune.scaled_current([cur], "m", 56, 0.33), 0.33 * 0.357 / 0.371)
         self.assertIsNone(mlp_tune.scaled_current([cur], "m", 50, 0.33))
         self.assertIsNone(mlp_tune.scaled_current([{**cur, "evalVersion": 2}], "m", 56, 0.33))
+
+
+class FixNames(unittest.TestCase):
+    def test_downloads_get_artist_title_and_lyrics_or_go(self):
+        import numpy as np
+
+        lrc = "[00:01.00]one\n[00:05.00]two\n[00:09.00]three\n[00:13.00]four\n"
+        calls = []
+
+        def fake_get(path, params):
+            calls.append((path, params))
+            t = params.get("track_name") or params.get("q") or ""
+            if "Idol" in t or "アイドル" in t:
+                rec = {"artistName": "YOASOBI", "trackName": "アイドル", "duration": 40, "syncedLyrics": lrc}
+                return rec if path == "get" else [{"artistName": "Cover Girl", "trackName": "Idol", "duration": 40, "syncedLyrics": lrc}, rec]
+            return None if path == "get" else []
+
+        old_get, old_yt = mlp_tune.lrclib_get, mlp_tune.youtube_channel
+        mlp_tune.lrclib_get = fake_get
+        mlp_tune.youtube_channel = lambda name: "YOASOBI" if "m9SMT5ipbxk" in name else ""
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                quiet = lambda secs: np.zeros(int(secs * 16000), dtype="int16")  # noqa: E731
+                mlp_tune.write_wav(d / "Idol [m9SMT5ipbxk].wav", quiet(40))
+                mlp_tune.write_wav(d / "Nothing Here [abcdefghijk].wav", quiet(40))
+                mlp_tune.write_wav(d / "Short.wav", quiet(10))
+                r = mlp_tune.fix_names(d)
+                self.assertEqual([f["to"] for f in r["fixed"]], ["YOASOBI - アイドル.wav"])
+                self.assertEqual(sorted(x["file"] for x in r["removed"]), ["Nothing Here [abcdefghijk].wav", "Short.wav"])
+                self.assertEqual(sorted(p.name for p in d.iterdir()), ["YOASOBI - アイドル.lrc", "YOASOBI - アイドル.wav"])
+                self.assertEqual(mlp_tune.fix_names(d)["alreadyFixed"], 1)
+        finally:
+            mlp_tune.lrclib_get, mlp_tune.youtube_channel = old_get, old_yt
+
+    def test_channel_names(self):
+        self.assertEqual(mlp_tune.clean_channel("Ado - Topic"), "Ado")
+        self.assertEqual(mlp_tune.clean_channel("TaylorSwiftVEVO"), "TaylorSwift")
+        self.assertEqual(mlp_tune.clean_channel("YOASOBI Official"), "YOASOBI")
+        self.assertEqual(mlp_tune.clean_channel("Kenshi Yonezu 米津玄師"), "Kenshi Yonezu 米津玄師")

@@ -215,28 +215,136 @@ def clean_title(t: str) -> str:
     return " ".join(t.split()).strip(" -")
 
 
-def find_synced_lyrics(artist: str, title: str, dur_ms: int) -> tuple[str | None, str]:
-    """LRCLIB synced lyrics for this song: exact lookup (±2 s), then search by title + artist / free text,
-    keeping results within 3 s of the audio's length. Returns (LRC text, why not)."""
+def _fold(s: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKC", s or "").casefold() if ch.isalnum())
+
+
+def find_lrclib(artist: str, title: str, dur_ms: int, hint: str = "") -> tuple[dict | None, str]:
+    """The LRCLIB record with synced lyrics for this song: exact lookup (±2 s), then search by title + artist /
+    free text, then (no artist known) by the title alone, keeping results within 3 s of the audio's length.
+    hint: a likely artist (e.g. the YouTube channel) that wins among several title-only matches.
+    Returns (record, why not)."""
     secs = round(dur_ms / 1000)
     title_c = clean_title(title)
     tries = []
     if artist and title_c:
         rec = lrclib_get("get", {"artist_name": artist, "track_name": title_c, "duration": secs})
         if rec and rec.get("syncedLyrics"):
-            return rec["syncedLyrics"], ""
+            return rec, ""
         tries.append(rec)
         tries += lrclib_get("search", {"track_name": title_c, "artist_name": artist}) or []
     tries += lrclib_get("search", {"q": f"{artist} {title_c}".strip()}) or []
-    close = [r for r in tries if r and abs((r.get("duration") or 0) - dur_ms / 1000) <= 3]
-    synced = [r for r in close if r.get("syncedLyrics")]
+    close = lambda rs: [r for r in rs if r and abs((r.get("duration") or 0) - dur_ms / 1000) <= 3]  # noqa: E731
+    synced = [r for r in close(tries) if r.get("syncedLyrics")]
+    if not synced and artist and title_c:  # the artist may be a channel name that isn't the singer
+        tries += lrclib_get("search", {"track_name": title_c}) or []
+        synced = [r for r in close(tries) if r.get("syncedLyrics")]
     if synced:
-        return min(synced, key=lambda r: abs(r["duration"] - dur_ms / 1000))["syncedLyrics"], ""
-    if any(r.get("instrumental") for r in close):
+        h = _fold(hint or artist)
+        def rank(r):
+            a = _fold(r.get("artistName", ""))
+            same = bool(h) and bool(a) and (a in h or h in a)
+            return (not same, abs(r["duration"] - dur_ms / 1000))
+        return min(synced, key=rank), ""
+    if any(r.get("instrumental") for r in close(tries)):
         return None, "LRCLIB lists it as instrumental"
-    if any(r.get("plainLyrics") for r in close):
+    if any(r.get("plainLyrics") for r in close(tries)):
         return None, "LRCLIB only has untimed lyrics for it"
     return None, f"no synced lyrics on LRCLIB for “{title_c}”" + (f" by {artist}" if artist else "") + " (rename the file “Artist - Title” if that's wrong)"
+
+
+def find_synced_lyrics(artist: str, title: str, dur_ms: int) -> tuple[str | None, str]:
+    """LRCLIB synced lyrics for this song. Returns (LRC text, why not)."""
+    rec, why = find_lrclib(artist, title, dur_ms)
+    return (rec["syncedLyrics"], "") if rec else (None, why)
+
+
+# ---- fixing download names: "Title [videoId].mp3" → "Artist - Title.mp3" with its .lrc next to it
+def youtube_channel(name: str) -> str:
+    """The YouTube channel of a downloaded video ("… [videoId].mp3"), cleaned up as an artist name; "" if unknown."""
+    import urllib.parse
+
+    m = re.search(r"[\[(]([A-Za-z0-9_-]{11})[\])]", name)
+    if not m:
+        return ""
+    url = "https://www.youtube.com/oembed?" + urllib.parse.urlencode({"url": f"https://www.youtube.com/watch?v={m.group(1)}", "format": "json"})
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": LRCLIB_CLIENT}), timeout=15) as r:
+            author = json.loads(r.read().decode("utf-8")).get("author_name", "")
+    except Exception:
+        return ""
+    return clean_channel(author)
+
+
+def clean_channel(author: str) -> str:
+    """'Ado - Topic' → 'Ado', 'TaylorSwiftVEVO' → 'TaylorSwift', 'YOASOBI Official' → 'YOASOBI'."""
+    a = re.sub(r"\s*-\s*Topic$", "", author or "")
+    a = re.sub(r"VEVO$", "", a)
+    a = re.sub(r"[\s/|]*(official( youtube)?( channel)?|オフィシャル.*|公式.*|チャンネル|channel|music)$", "", a, flags=re.I)
+    return " ".join(a.split()).strip(" -_|")
+
+
+def fix_names(src: Path, remove_missing: bool = True) -> dict:
+    """Every audio file in SRC (not in subfolders) gets its singer and title from LRCLIB and is renamed
+    "Artist - Title.ext" with the synced lyrics saved next to it as "Artist - Title.lrc". The artist comes
+    from the name ("Artist - Title") or, for downloads named "Title [videoId]", the YouTube channel; LRCLIB
+    has the final say. A file with no synced lyrics anywhere goes to the Trash (remove_missing)."""
+    fixed, removed, kept, ok = [], [], [], []
+    files = sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXT and not p.name.startswith("."))
+    for i, audio_p in enumerate(files):
+        emit("fixing", n=i + 1, of=len(files), file=audio_p.name)
+        lrc_p = next((q for q in (audio_p.with_suffix(e) for e in LYRICS_EXT) if q.is_file()), None)
+        stem = strip_ids(audio_p.stem)
+        if " - " in stem and lrc_p is not None and stem == audio_p.stem:
+            ok.append(audio_p.name)  # already "Artist - Title" with its lyrics (an earlier run)
+            continue
+        why = "can't read how long it is"
+        try:
+            import av
+
+            with av.open(str(audio_p)) as f:
+                dur = round((f.duration or 0) / 1000)
+                tags = {k.lower(): v for k, v in (f.metadata or {}).items()}
+        except Exception as e:
+            dur, tags = 0, {}
+            why = f"can't read the audio ({e})"
+        if dur < 30_000:
+            why = "shorter than 30 s" if dur else why
+            if remove_missing:
+                where = remove_file(audio_p)
+                removed.append({"file": audio_p.name, "why": why, "to": where})
+            else:
+                kept.append(f"{audio_p.name}: {why}")
+            continue
+        artist, title = (stem.split(" - ", 1) + [""])[:2] if " - " in stem else ("", stem)
+        title = strip_ids(tags.get("title") or title or stem)
+        artist = strip_ids(tags.get("artist") or artist) if (tags.get("artist") or artist) else ""
+        channel = "" if artist else youtube_channel(audio_p.name)
+        try:
+            rec, why = find_lrclib(artist or channel, title, dur, hint=channel)
+        except Exception as e:
+            kept.append(f"{audio_p.name}: couldn't reach LRCLIB ({e}); tried again next time")
+            continue
+        if not rec:
+            if remove_missing:
+                where = remove_file(audio_p)
+                if lrc_p:
+                    remove_file(lrc_p)
+                removed.append({"file": audio_p.name, "why": why, "to": where})
+            else:
+                kept.append(f"{audio_p.name}: {why}")
+            continue
+        name = safe_name(f"{rec.get('artistName') or artist or channel} - {rec.get('trackName') or title}") or safe_name(stem)
+        new_audio = audio_p.with_name(name + audio_p.suffix.lower())
+        if new_audio != audio_p and new_audio.exists():
+            kept.append(f"{audio_p.name}: “{new_audio.name}” is already here (same song twice?)")
+            continue
+        if lrc_p and lrc_p.with_name(name + ".lrc") != lrc_p:
+            remove_file(lrc_p)  # an old lyrics file under the old name
+        audio_p.rename(new_audio)
+        new_audio.with_suffix(".lrc").write_text(rec["syncedLyrics"], encoding="utf-8")
+        fixed.append({"from": audio_p.name, "to": new_audio.name})
+    return {"fixed": fixed, "removed": removed, "kept": kept, "alreadyFixed": len(ok)}
 
 
 def remove_file(p: Path) -> str:
@@ -248,7 +356,7 @@ def remove_file(p: Path) -> str:
             dest = trash / f"{p.stem} {datetime.now().strftime('%H%M%S')}{p.suffix}"
         shutil.move(str(p), str(dest))
         return "Trash"
-    p.unlink()
+    shutil.rmtree(p) if p.is_dir() else p.unlink()
     return "deleted"
 
 
@@ -363,6 +471,7 @@ def add_songs(data: Path, src: Path, move_done: bool = False, lookup: bool = Tru
             "lang": script_lang([l["text"] for l in lines]),
             "lines": lines,
             "app": "mlp_tune add",
+            "file": audio_p.name,
             "covered": [[0, dur]],
             "savedUnix": int(time.time()),
         }
@@ -672,6 +781,57 @@ def screen_songs(env, songs: list[dict], clips: "Clips", langs: dict, data: Path
 STOP = {"asked": False}
 
 
+def song_langs(env, songs: list[dict], clips: "Clips", data: Path) -> dict:
+    """langs.json {song id: language}: from the lyrics' script, else Whisper's guess on the first clip."""
+    langs_p = data / "langs.json"
+    langs = json.loads(langs_p.read_text(encoding="utf-8")) if langs_p.is_file() else {}
+    for s in songs:
+        k = song_id(s)
+        if s.get("lang") in env.langs:
+            langs[k] = s["lang"]
+        elif k not in langs:
+            first = next(iter(windows(s)), None)
+            langs[k] = env.detect_language(clips.mixed(s, first["from"], first["to"])) if first else "en"
+    langs_p.write_text(json.dumps(langs, ensure_ascii=False, indent=1), encoding="utf-8")
+    return langs
+
+
+def screen_here(data: Path, src: Path | None, device: str = "auto", remove: bool = True) -> int:
+    """The wrong-lyrics check on this computer, for songs not checked yet: the original model hears 3 clips
+    of each. Songs whose lyrics don't fit the singing leave the training set (and SRC) for the Trash. The
+    results go into screen.json, so Kaggle doesn't check these songs again."""
+    songs = base.load_songs(data)
+    p = data / "screen.json"
+    done = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    todo = [s for s in songs if song_id(s) not in done]
+    if not todo:
+        emit("screened", excluded=[], doubtful=[], checked=0, detail="Every song was checked already.")
+        return 0
+    device = pick_device(device)
+    env = Env(data, base.BASE_MODEL, device, default_dtype(device))
+    clips = Clips("off")
+    langs = song_langs(env, todo, clips, data)
+    sc = screen_songs(env, todo, clips, langs, data, batch={"cuda": 8, "mps": 4, "cpu": 2}[device])
+    bad = [s for s in todo if wrong_lyrics(sc.get(song_id(s)))]
+    removed = []
+    for s in bad:
+        folder = s["audio"].parent
+        meta = json.loads((folder / "song.json").read_text(encoding="utf-8"))
+        r = sc[song_id(s)]
+        why = f"the lyrics don't fit the singing (heard {r['hit']:.0%} of their words)"
+        where = "kept"
+        if remove:
+            where = remove_file(folder)
+            for q in ([src / meta["file"], (src / meta["file"]).with_suffix(".lrc")] if src and meta.get("file") else []):
+                if q.exists():
+                    remove_file(q)
+        removed.append({"file": meta.get("file") or song_name(s), "why": why, "to": where})
+    doubtful = sorted(({"song": song_name(s), **{x: sc[song_id(s)].get(x) for x in ("hit", "error")}} for s in todo if s not in bad and (sc[song_id(s)].get("error") or 0) >= 0.6), key=lambda d: d["hit"] or 0)
+    emit("screened", excluded=[r["file"] for r in removed], removed=removed, doubtful=doubtful, checked=len(todo),
+         detail=f"Checked {len(todo)} new songs; {len(bad)} have lyrics that don't fit the singing" + (" and went to the Trash" if remove and bad else ""))
+    return 0
+
+
 def stop_file(data: Path) -> Path:
     return data / "runs" / "stop"
 
@@ -849,16 +1009,7 @@ def run(args) -> int:
     if args.vocals != "off":
         have = sum(1 for s in songs if clips.vocals_of(s))
         emit("log", message=f"vocals ({args.vocals}): {have} of {len(songs)} songs have isolated vocals" + ("" if have == len(songs) else "; the rest use the mix (run vocals.py)"))
-    langs_p = data / "langs.json"
-    langs = json.loads(langs_p.read_text(encoding="utf-8")) if langs_p.is_file() else {}
-    for s in songs:
-        k = song_id(s)
-        if s.get("lang") in env.langs:
-            langs[k] = s["lang"]
-        elif k not in langs:
-            first = next(iter(windows(s)), None)
-            langs[k] = env.detect_language(clips.mixed(s, first["from"], first["to"])) if first else "en"
-    langs_p.write_text(json.dumps(langs, ensure_ascii=False, indent=1), encoding="utf-8")
+    langs = song_langs(env, songs, clips, data)
 
     train_s, test_s = base.split_songs(songs, data)  # every song keeps its side, also one left out below
     excluded: list[str] = []
@@ -1505,6 +1656,14 @@ def main() -> int:
     ad.add_argument("--move", action="store_true", help="move added files into <from>/added")
     ad.add_argument("--no-lookup", action="store_true", help="don't look up lyrics on LRCLIB for files without a lyrics file")
     ad.add_argument("--remove-missing", action="store_true", help="remove files that can't become training songs (no synced lyrics found, unreadable); Mac: to the Trash")
+    fx = sub.add_parser("fix-names", help="rename downloads 'Artist - Title' from LRCLIB, save their .lrc, Trash the ones with no synced lyrics")
+    fx.add_argument("--dir", required=True)
+    fx.add_argument("--keep-missing", action="store_true", help="keep files with no synced lyrics instead of moving them to the Trash")
+    sc = sub.add_parser("screen", help="the wrong-lyrics check on this computer for songs not checked yet")
+    sc.add_argument("--data", required=True)
+    sc.add_argument("--from", dest="src", help="the folder the songs were added from (their files go too)")
+    sc.add_argument("--device", default="auto")
+    sc.add_argument("--keep", action="store_true", help="only report, remove nothing")
     st = sub.add_parser("stats")
     st.add_argument("--data", required=True)
     hl = sub.add_parser("hf-login", help="one time: Hugging Face token (read from stdin) → creates <you>/mlp-whisper-tuned")
@@ -1563,6 +1722,11 @@ def main() -> int:
         res = add_songs(Path(a.data).expanduser(), Path(a.src).expanduser(), a.move, not a.no_lookup, a.remove_missing)
         emit("added", **res)
         return 0
+    if a.cmd == "fix-names":
+        emit("fixed", **fix_names(Path(a.dir).expanduser(), remove_missing=not a.keep_missing))
+        return 0
+    if a.cmd == "screen":
+        return screen_here(Path(a.data).expanduser(), Path(a.src).expanduser() if a.src else None, a.device, remove=not a.keep)
     if a.cmd == "stats":
         emit("stats", **base.stats(Path(a.data).expanduser()))
         return 0
