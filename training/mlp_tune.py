@@ -293,10 +293,15 @@ def fix_names(src: Path, remove_missing: bool = True) -> dict:
     files = sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXT and not p.name.startswith("."))
     for i, audio_p in enumerate(files):
         emit("fixing", n=i + 1, of=len(files), file=audio_p.name)
+
+        def item(result: str, _f: str = audio_p.name, **kw) -> None:  # one line per file for the live view
+            emit("fix-item", file=_f, result=result, **kw)
+
         lrc_p = next((q for q in (audio_p.with_suffix(e) for e in LYRICS_EXT) if q.is_file()), None)
         stem = strip_ids(audio_p.stem)
         if " - " in stem and lrc_p is not None and stem == audio_p.stem:
             ok.append(audio_p.name)  # already "Artist - Title" with its lyrics (an earlier run)
+            item("ok")
             continue
         why = "can't read how long it is"
         try:
@@ -313,8 +318,10 @@ def fix_names(src: Path, remove_missing: bool = True) -> dict:
             if remove_missing:
                 where = remove_file(audio_p)
                 removed.append({"file": audio_p.name, "why": why, "to": where})
+                item("removed", why=why, to=where)
             else:
                 kept.append(f"{audio_p.name}: {why}")
+                item("kept", why=why)
             continue
         artist, title = (stem.split(" - ", 1) + [""])[:2] if " - " in stem else ("", stem)
         title = strip_ids(tags.get("title") or title or stem)
@@ -324,6 +331,7 @@ def fix_names(src: Path, remove_missing: bool = True) -> dict:
             rec, why = find_lrclib(artist or channel, title, dur, hint=channel)
         except Exception as e:
             kept.append(f"{audio_p.name}: couldn't reach LRCLIB ({e}); tried again next time")
+            item("kept", why="couldn't reach LRCLIB; tried again next time")
             continue
         if not rec:
             if remove_missing:
@@ -331,19 +339,23 @@ def fix_names(src: Path, remove_missing: bool = True) -> dict:
                 if lrc_p:
                     remove_file(lrc_p)
                 removed.append({"file": audio_p.name, "why": why, "to": where})
+                item("removed", why=why, to=where)
             else:
                 kept.append(f"{audio_p.name}: {why}")
+                item("kept", why=why)
             continue
         name = safe_name(f"{rec.get('artistName') or artist or channel} - {rec.get('trackName') or title}") or safe_name(stem)
         new_audio = audio_p.with_name(name + audio_p.suffix.lower())
         if new_audio != audio_p and new_audio.exists():
             kept.append(f"{audio_p.name}: “{new_audio.name}” is already here (same song twice?)")
+            item("kept", why=f"“{new_audio.name}” is already here (same song twice?)")
             continue
         if lrc_p and lrc_p.with_name(name + ".lrc") != lrc_p:
             remove_file(lrc_p)  # an old lyrics file under the old name
         audio_p.rename(new_audio)
         new_audio.with_suffix(".lrc").write_text(rec["syncedLyrics"], encoding="utf-8")
         fixed.append({"from": audio_p.name, "to": new_audio.name})
+        item("fixed", to=new_audio.name)
     return {"fixed": fixed, "removed": removed, "kept": kept, "alreadyFixed": len(ok)}
 
 
@@ -402,10 +414,12 @@ def add_songs(data: Path, src: Path, move_done: bool = False, lookup: bool = Tru
                     if q and q.exists():
                         where = remove_file(q)
                 removed.append({"file": audio_p.name, "why": why, "to": where})
+                emit("add-item", file=audio_p.name, result="removed", why=why, to=where)
                 return
             except OSError as e:
                 why += f" (couldn't remove it: {e})"
         skipped.append(f"{audio_p.name}: {why}")
+        emit("add-item", file=audio_p.name, result="skipped", why=why)
 
     known = known_songs(data)  # [(normalised title, duration ms, folder)] of songs already in the set
     done_dir = src / "added"
@@ -477,6 +491,7 @@ def add_songs(data: Path, src: Path, move_done: bool = False, lookup: bool = Tru
         }
         (folder / "song.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
         added.append(folder.name)
+        emit("add-item", file=audio_p.name, result="added", name=folder.name)
         known.append((norm_title(title), dur, folder.name))
         if move_done:
             done_dir.mkdir(exist_ok=True)
@@ -767,6 +782,8 @@ def screen_songs(env, songs: list[dict], clips: "Clips", langs: dict, data: Path
                 hyps = env.generate([clips.get(s, w["from"], w["to"]) for w in part], lang)
                 pairs += [(base.join_text(w["lines"], lang), h, lang) for w, h in zip(part, hyps)]
             done[song_id(s)] = {**screen_score(pairs), "title": song_name(s)}
+            r = done[song_id(s)]
+            emit("screen-item", n=n, total=len(todo), song=song_name(s), hit=r.get("hit"), error=r.get("error"), wrong=wrong_lyrics(r), elapsedS=round(time.time() - t))
             if n % 10 == 0 or n == len(todo):
                 emit("screen", done=n, total=len(todo), elapsedS=round(time.time() - t))
                 p.write_text(json.dumps(done, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -802,6 +819,7 @@ def screen_here(data: Path, src: Path | None, device: str = "auto", remove: bool
     results go into screen.json, so Kaggle doesn't check these songs again."""
     songs = base.load_songs(data)
     p = data / "screen.json"
+    emit("stage", stage="screen-list", detail="Getting the list of songs Kaggle already checked…")
     with contextlib.suppress(Exception):  # songs Kaggle already checked aren't checked again here
         import tempfile
 

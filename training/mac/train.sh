@@ -234,16 +234,29 @@ for l in sys.stdin:
     DIR="${1:?usage: train.sh prep FOLDER}"
     setup
     REC="$DIR/abcd results.txt"
+    ERRS="$DATA/runs/prep-errors.log"
+    mkdir -p "$DATA/runs"
+    : > "$ERRS"
     printf '\n==== %s\n' "$(date '+%Y-%m-%d %H:%M')" >> "$REC"
     export PYTORCH_ENABLE_MPS_FALLBACK=1 HF_HOME="$DATA/hf-cache" HF_HUB_DISABLE_TELEMETRY=1
-    say "1/3  Fixing names and finding synced lyrics on LRCLIB (songs with none go to the Trash)…"
-    "$PY" "$SRC/mlp_tune.py" fix-names --dir "$DIR" | "$PY" "$HERE/show_prep.py" "$REC"
-    say "2/3  Adding them to the training songs…"
-    "$PY" "$SRC/mlp_tune.py" add --data "$DATA" --from "$DIR" --no-lookup | "$PY" "$HERE/show_prep.py" "$REC"
-    say "3/3  Checking on this Mac that each song's lyrics fit the singing (Whisper; wrong ones go to the Trash)…"
-    caffeinate -i "$PY" "$SRC/mlp_tune.py" screen --data "$DATA" --from "$DIR" | "$PY" "$HERE/show_prep.py" "$REC"
-    say "Done. What happened to each song is in: $REC"
-    echo "Nothing was uploaded. Send the songs for Kaggle when you want with: bash \"$HERE/train.sh\" kaggle"
+    # Room for the live view: grow the Terminal window to 130 × 42 if smaller.
+    if [ -t 1 ] && [ "$(tput cols 2>/dev/null || echo 200)" -lt 130 -o "$(tput lines 2>/dev/null || echo 60)" -lt 42 ]; then
+      printf '\033[8;42;130t'
+      sleep 0.3
+    fi
+    # One live view for all three steps: each step's JSON lines go to show_prep.py, warnings to $ERRS.
+    step() {  # step N TITLE command…
+      local n="$1" title="$2"
+      shift 2
+      printf '{"event": "step", "n": %s, "of": 3, "title": "%s"}\n' "$n" "$title"
+      "$@" 2>>"$ERRS" || printf '{"event": "error", "message": "Step %s stopped (exit code %s); details in %s"}\n' "$n" "$?" "$ERRS"
+    }
+    {
+      step 1 "Fix names + find synced lyrics" "$PY" "$SRC/mlp_tune.py" fix-names --dir "$DIR"
+      step 2 "Add to the training songs" "$PY" "$SRC/mlp_tune.py" add --data "$DATA" --from "$DIR" --no-lookup
+      step 3 "Check the lyrics fit the singing" caffeinate -i "$PY" "$SRC/mlp_tune.py" screen --data "$DATA" --from "$DIR"
+      printf '{"event": "finish"}\n'
+    } | "$PY" "$HERE/show_prep.py" "$REC"
     ;;
   test) shift; setup; start 1 --smoke "$@" ;;
   [0-9]*) shift; setup; start "$cmd" "$@" ;;
